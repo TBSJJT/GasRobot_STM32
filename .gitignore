@@ -1,0 +1,47 @@
+# ==================================================
+# STM32 / Keil MDK Project
+# ==================================================
+
+# ---------- Keil build output ----------
+OBJ/
+Objects/
+Listings/
+
+*.o
+*.obj
+*.d
+*.crf
+*.lst
+*.map
+*.axf
+*.elf
+*.hex
+*.bin
+*.dep
+
+# ---------- Keil temporary / user files ----------
+*.uvguix.*
+*.uvgui.*
+*.bak
+*.tmp
+*.log
+
+# J-Link log
+JLinkLog.txt
+*/JLinkLog.txt
+
+# ---------- VS Code / EIDE generated files ----------
+vs/.cmsis/
+vs/.eide/
+
+# Claude/local AI settings
+vs/.claude/
+
+# ---------- OS temporary files ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- Python cache, if scripts are added later ----------
+__pycache__/
+*.pyc
