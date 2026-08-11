@@ -7,7 +7,7 @@
 #define FRAME_HEADER 0x7B
 #define FRAME_TAIL 0x7D
 #define RECEIVE_DATA_SIZE 9U
-#define SEND_DATA_SIZE 21U
+#define SEND_DATA_SIZE 22U
 
 #define ROS_LINEAR_MAX_MMPS 500
 #define ROS_ANGULAR_MAX_MRADPS 1200
@@ -15,8 +15,9 @@
 
 /*
  * RX: 7B vx/i16 vy/i16 wz/i16 sum[1..6] 7D，9字节。
- * TX: 7B vx/i16 vy/i16 wz/i16 accXYZ gyroXYZ sum[1..18] 7D，21字节。
+ * TX: 7B vx/i16 vy/i16 wz/i16 accXYZ gyroXYZ yaw/u8 sum[1..19] 7D，22字节。
  * 所有i16均为有符号大端；vx/vy为mm/s，wz为mrad/s，IMU为原始计数。
+ * yaw 将一周均分为 256 份：0～255 对应 0～360°，分辨率为 1.40625°。
  */
 typedef struct
 {

@@ -1,6 +1,6 @@
 /*
  * 文件：usart3.c
- * 作用：接收 ROS2 速度命令，并发送轮速、加速度和陀螺仪遥测帧。
+ * 作用：接收 ROS2 速度命令，并发送轮速、IMU 原始量和姿态航向遥测帧。
  */
 
 #include "usart3.h"
@@ -43,6 +43,24 @@ static short Clamp_FloatToI16(float value)
     if (value < -32768.0f)
         return -32768;
     return (short)value;
+}
+
+static u8 Pack_YawU8(float yaw_deg)
+{
+    u16 quantized;
+
+    /*
+     * Mahony 解算的 Yaw 范围为 [-180°, 180°]。
+     * 协议使用无符号单字节表示一整周，负角度先转换到 [0°, 360°)。
+     */
+    while (yaw_deg < 0.0f)
+        yaw_deg += 360.0f;
+    while (yaw_deg >= 360.0f)
+        yaw_deg -= 360.0f;
+
+    /* 四舍五入后可能得到 256，按一周回绕到 0。 */
+    quantized = (u16)(yaw_deg * (256.0f / 360.0f) + 0.5f);
+    return (u8)(quantized & 0xFFU);
 }
 
 void uart3_init(u32 bound)
@@ -177,7 +195,10 @@ void Data_transition(void)
     gyro_y = Clamp_FloatToI16(-Gyro_y * 131.0f);
     gyro_z = Clamp_FloatToI16(Gyro_z * 131.0f);
 
-    /* 遥测帧：帧头 + 轮速/加速度/角速度各三轴 + 校验和 + 帧尾，共 21 字节。 */
+    /*
+     * 遥测帧：帧头 + 轮速/加速度/角速度各三轴 + 绝对 Yaw + 校验和 + 帧尾，
+     * 共 22 字节。Yaw 直接取下位机已积分的姿态角，ROS 端不再重复积分。
+     */
     Send_Data.buffer[0] = FRAME_HEADER;
     Pack_I16BE(&Send_Data.buffer[1], vx_mmps);
     Pack_I16BE(&Send_Data.buffer[3], vy_mmps);
@@ -188,10 +209,11 @@ void Data_transition(void)
     Pack_I16BE(&Send_Data.buffer[13], gyro_x);
     Pack_I16BE(&Send_Data.buffer[15], gyro_y);
     Pack_I16BE(&Send_Data.buffer[17], gyro_z);
-    for (i = 1; i <= 18; i++)
+    Send_Data.buffer[19] = Pack_YawU8(Yaw);
+    for (i = 1; i <= 19; i++)
         checksum += Send_Data.buffer[i];
-    Send_Data.buffer[19] = checksum;
-    Send_Data.buffer[20] = FRAME_TAIL;
+    Send_Data.buffer[20] = checksum;
+    Send_Data.buffer[21] = FRAME_TAIL;
 
     Move_X_Show = vx_mmps;
     Move_Y_Show = vy_mmps;
