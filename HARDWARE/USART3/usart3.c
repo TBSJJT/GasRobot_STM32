@@ -13,6 +13,7 @@ static volatile short ros_command_y_mmps;
 static volatile short ros_command_z_mradps;
 static volatile u32 ros_command_sequence;
 
+/* 解析协议中的大端有符号整数，返回 int16。 */
 static short Unpack_I16BE(const u8 *src)
 {
     /* 协议中的 16 位有符号数均采用高字节在前。 */
@@ -45,22 +46,21 @@ static short Clamp_FloatToI16(float value)
     return (short)value;
 }
 
-static u8 Pack_YawU8(float yaw_deg)
+static short Yaw_ToCentidegrees(float yaw_deg)
 {
-    u16 quantized;
-
     /*
      * Mahony 解算的 Yaw 范围为 [-180°, 180°]。
-     * 协议使用无符号单字节表示一整周，负角度先转换到 [0°, 360°)。
+     * 这里仍执行归一化，防止后续姿态算法调整后输出超出协议范围。
      */
-    while (yaw_deg < 0.0f)
-        yaw_deg += 360.0f;
-    while (yaw_deg >= 360.0f)
+    while (yaw_deg > 180.0f)
         yaw_deg -= 360.0f;
+    while (yaw_deg < -180.0f)
+        yaw_deg += 360.0f;
 
-    /* 四舍五入后可能得到 256，按一周回绕到 0。 */
-    quantized = (u16)(yaw_deg * (256.0f / 360.0f) + 0.5f);
-    return (u8)(quantized & 0xFFU);
+    /* 使用0.01°整数传输，并对正负数执行对称四舍五入。 */
+    if (yaw_deg >= 0.0f)
+        return Clamp_FloatToI16(yaw_deg * 100.0f + 0.5f);
+    return Clamp_FloatToI16(yaw_deg * 100.0f - 0.5f);
 }
 
 void uart3_init(u32 bound)
@@ -197,7 +197,7 @@ void Data_transition(void)
 
     /*
      * 遥测帧：帧头 + 轮速/加速度/角速度各三轴 + 绝对 Yaw + 校验和 + 帧尾，
-     * 共 22 字节。Yaw 直接取下位机已积分的姿态角，ROS 端不再重复积分。
+     * 共 23 字节。Yaw 直接取下位机已积分的姿态角，ROS 端不再重复积分。
      */
     Send_Data.buffer[0] = FRAME_HEADER;
     Pack_I16BE(&Send_Data.buffer[1], vx_mmps);
@@ -209,11 +209,11 @@ void Data_transition(void)
     Pack_I16BE(&Send_Data.buffer[13], gyro_x);
     Pack_I16BE(&Send_Data.buffer[15], gyro_y);
     Pack_I16BE(&Send_Data.buffer[17], gyro_z);
-    Send_Data.buffer[19] = Pack_YawU8(Yaw);
-    for (i = 1; i <= 19; i++)
+    Pack_I16BE(&Send_Data.buffer[19], Yaw_ToCentidegrees(Yaw));
+    for (i = 1; i <= 20; i++)
         checksum += Send_Data.buffer[i];
-    Send_Data.buffer[20] = checksum;
-    Send_Data.buffer[21] = FRAME_TAIL;
+    Send_Data.buffer[21] = checksum;
+    Send_Data.buffer[22] = FRAME_TAIL;
 
     Move_X_Show = vx_mmps;
     Move_Y_Show = vy_mmps;
