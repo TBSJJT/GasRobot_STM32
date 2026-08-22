@@ -128,7 +128,7 @@ void IMU_BiasKalman_Init(float bias_x_lsb, float bias_y_lsb, float bias_z_lsb, f
     stationary_time_s = 0.0f;
     stationary = 0U;
 }
-
+/* imu 零偏卡尔曼滤波更新 */
 void IMU_BiasKalman_Update(int16_t acc_x_lsb, int16_t acc_y_lsb, int16_t acc_z_lsb,
                            int16_t gyro_x_lsb, int16_t gyro_y_lsb, int16_t gyro_z_lsb,
                            float temperature_c, float dt_s, uint8_t chassis_stationary_hint,

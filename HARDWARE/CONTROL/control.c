@@ -30,11 +30,15 @@
 #define STATIONARY_ENCODER_LIMIT 2
 #define STATIONARY_TARGET_LIMIT 0.5f
 
-static u8 remote_heading_hold_active = 0;
+static u8 remote_heading_hold_active = 0;// 遥控平移航向保持状态标志
+Smooth_Control smooth_control; // 平滑控制中间变量，全向移动小车专用
+Motor_parameter MOTOR_A, MOTOR_B, MOTOR_C, MOTOR_D;
+u8 Gyro_flash_flag = 1; // 陀螺仪零点漂移刷新标志
+extern u32 calib_sample_count;// 编码器累计采样数，用于里程统计和 ROS2 反馈
 
+/* 目标速度和四轮编码器同时接近零，才允许 IMU 进入静止校零。 */
 static u8 Chassis_Stationary_Hint(void)
 {
-    /* 目标速度和四轮编码器同时接近零，才允许 IMU 进入静止校零。 */
     if (MOTOR_A.Target < -STATIONARY_TARGET_LIMIT || MOTOR_A.Target > STATIONARY_TARGET_LIMIT ||
         MOTOR_B.Target < -STATIONARY_TARGET_LIMIT || MOTOR_B.Target > STATIONARY_TARGET_LIMIT ||
         MOTOR_C.Target < -STATIONARY_TARGET_LIMIT || MOTOR_C.Target > STATIONARY_TARGET_LIMIT ||
@@ -53,7 +57,7 @@ static u8 Chassis_Stationary_Hint(void)
 
     return 1U;
 }
-
+/* 蓝牙控制线速度 */
 static u16 Bluetooth_LinearSpeedMmps(void)
 {
     u8 level = Bluetooth_Speed_Level;
@@ -61,12 +65,12 @@ static u16 Bluetooth_LinearSpeedMmps(void)
         level = BLUETOOTH_SPEED_LEVEL_MAX;
     return (u16)(BLUETOOTH_SPEED_MIN_MMPS + level * BLUETOOTH_SPEED_STEP_MMPS);
 }
-
+/* 蓝牙控制角速度 */
 static float Bluetooth_TurnSpeedRadps(void)
 {
     return 0.5f + 0.125f * Bluetooth_Speed_Level;
 }
-
+/* 角度归一化到 [-180, 180) */
 static float Wrap_Angle_180(float angle_deg)
 {
     while (angle_deg > 180.0f)
@@ -75,13 +79,13 @@ static float Wrap_Angle_180(float angle_deg)
         angle_deg += 360.0f;
     return angle_deg;
 }
-
+/* 重置遥控航向保持 */
 static void Remote_Heading_Reset(void)
 {
     Yaw_set = Yaw;
     remote_heading_hold_active = 0;
 }
-
+/* pd航向修正 */
 static float Remote_Heading_Correction(void)
 {
     float yaw_error_deg;
@@ -115,12 +119,7 @@ static float Remote_Heading_Correction(void)
 
     return wz_correction;
 }
-
-Smooth_Control smooth_control; // 平滑控制中间变量，全向移动小车专用
-Motor_parameter MOTOR_A, MOTOR_B, MOTOR_C, MOTOR_D;
-u8 Gyro_flash_flag = 1; // 陀螺仪零点漂移刷新标志
-extern u32 calib_sample_count;
-
+/* imu 10ms任务，获取陀螺仪和加速度计数据，更新四元数姿态。*/
 void IMU_Task_10ms(float dt_s)
 {
     get_icm20602_motion6_simspi();

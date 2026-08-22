@@ -63,9 +63,9 @@ static u8 Task_Take(volatile u8 *flag)
 
 int main(void)
 {
-    u32 last_imu_time_ms = 0U;
-    u32 current_imu_time_ms;
-    u32 elapsed_imu_time_ms;
+    u32 last_imu_time_ms = 0U;// 上次 IMU 任务的系统时间，单位 ms
+    u32 current_imu_time_ms;// 本次 IMU 任务的系统时间，单位 ms
+    u32 elapsed_imu_time_ms;// 本次 IMU 任务与上次的时间差，单位 ms
 
     /* 基础外设和底盘驱动初始化。 */
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
@@ -82,7 +82,6 @@ int main(void)
     Encoder_Init_TIM2();
 
     /* IMU 校准期间必须保持机器人完全静止。 */
-    delay_ms(1000);
     icm20602_init_simspi();
     icm20602_gyro_calibrate();
     IMU_BiasKalman_Init(icm_gyro_bias_x, icm_gyro_bias_y, icm_gyro_bias_z, icm_temperature_c);
@@ -94,7 +93,7 @@ int main(void)
     oled_show();
     Watchdog_Init();
     TIM7_Int_Init(10 - 1, 8400 - 1); /* 84 MHz / 8400 / 10 = 1 kHz。 */
-
+    //WS2812b_Configuration();// RGB灯初始化
     while (1)
     {
         Watchdog_Feed();
@@ -106,6 +105,8 @@ int main(void)
             LED1 = !LED1;
             oledshow_flage = !oledshow_flage;
             mode_choose = !mode_choose;
+        		ws2812_color+=1;
+            if(ws2812_color==8)ws2812_color=0;
         }
 
         /*
@@ -114,6 +115,9 @@ int main(void)
          */
         if (Task_Take(&task_flag_10ms))
         {
+        	if(ws2812_mode==0)RGB_Breathing(Pixel_S1_NUM,ws2812_color);   //RGB_Breathing SET
+			else RGB_Marquee(Pixel_S1_NUM,5,ws2812_color);                //RGB_Marquee SET(1-100Hz)
+
             current_imu_time_ms = system_time_ms;
             if (last_imu_time_ms == 0U)
                 elapsed_imu_time_ms = 10U;

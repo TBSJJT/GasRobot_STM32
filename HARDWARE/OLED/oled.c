@@ -373,7 +373,7 @@ static void oled_show_normal(void)
     OLED_ShowString(65, 20, "deg", 12);
 
     OLED_ShowString(0, 30, "YAW:", 12);
-    OLED_ShowFloat(35, 30, Yaw, 2, 1, 12);
+    OLED_ShowFloat(30, 30, Yaw, 2, 2, 12);
     OLED_ShowString(65, 30, "deg", 12);
     // S=静止且 ZARU 生效，M=运动积分，!=启动校准失败
     OLED_ShowChar(100, 30,

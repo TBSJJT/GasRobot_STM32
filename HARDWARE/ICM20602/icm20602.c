@@ -36,8 +36,8 @@ float icm_gyro_bias_y = 0.0f;
 float icm_gyro_bias_z = 0.0f;
 uint8_t icm_gyro_calibration_ok = 0U;
 
-#define GYRO_CALIBRATION_SAMPLES 500U
-#define GYRO_CALIBRATION_MAX_ATTEMPTS 2000U
+#define GYRO_CALIBRATION_SAMPLES 500U  // 校准采样数
+#define GYRO_CALIBRATION_MAX_ATTEMPTS 2000U// 最大采样尝试数
 #define GYRO_CALIBRATION_RATE_LIMIT_RAW 131
 #define GYRO_CALIBRATION_ACC_MIN_RAW 3482.0f
 #define GYRO_CALIBRATION_ACC_MAX_RAW 4710.0f
@@ -62,7 +62,7 @@ void icm20602_gyro_calibrate(void)
     float variance_z;
 
     /* Let the clock and MEMS element settle before measuring zero rate. */
-    delay_ms(1500);
+    delay_ms(1000);
 
     for (attempt = 0U;
          attempt < GYRO_CALIBRATION_MAX_ATTEMPTS && accepted < GYRO_CALIBRATION_SAMPLES; attempt++)
@@ -122,7 +122,6 @@ void icm20602_gyro_calibrate(void)
 //  @since      v1.0
 //  使用示例：执行后可读取对应的全局变量
 //-------------------------------------------------------------------------------------------------------------------
-
 void icm20602_self4_check(void)
 {
     uint8_t val;
@@ -135,7 +134,7 @@ void icm20602_self4_check(void)
         // 3 可能你需要外接上拉电阻，上拉到3.3V
     } while (0x2E != val);
 }
-
+/* icm20602 GPIO初始化 */
 void icm20602_gpio_init(void)
 {
     GPIO_InitTypeDef GPIO_InitStructure;

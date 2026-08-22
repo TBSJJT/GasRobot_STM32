@@ -41,18 +41,18 @@ void WS2812b_Configuration(void)
     SPI_InitTypeDef SPI_InitStructure;
     DMA_InitTypeDef DMA_InitStructure;
 
-    RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOC, ENABLE); // 使能GPIOC时钟
-    RCC_APB1PeriphClockCmd(RCC_APB1Periph_SPI3, ENABLE);  // 使能SPI3时钟
+    RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOB, ENABLE); // 使能GPIOB时钟
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_SPI2, ENABLE);  // 使能SPI2时钟
     RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_DMA1, ENABLE);  // DMA1时钟使能
 
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_12;         // PC12复用功能输出
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_15;         // PB15复用功能输出
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_AF;       // 复用功能
     GPIO_InitStructure.GPIO_OType = GPIO_OType_PP;     // 推挽输出
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_100MHz; // 100MHz
     GPIO_InitStructure.GPIO_PuPd = GPIO_PuPd_UP;       // 上拉
-    GPIO_Init(GPIOC, &GPIO_InitStructure);             // 初始化
+    GPIO_Init(GPIOB, &GPIO_InitStructure);             // 初始化
 
-    GPIO_PinAFConfig(GPIOC, GPIO_PinSource12, GPIO_AF_SPI3); // PC12复用为 SPI3
+    GPIO_PinAFConfig(GPIOB, GPIO_PinSource15, GPIO_AF_SPI2); // PB15复用为 SPI2_MOSI
 
     SPI_InitStructure.SPI_Direction =
         SPI_Direction_2Lines_FullDuplex; // 设置SPI单向或者双向的数据模式:SPI设置为双线双向全双工
@@ -67,18 +67,19 @@ void WS2812b_Configuration(void)
     SPI_InitStructure.SPI_FirstBit =
         SPI_FirstBit_MSB; // 指定数据传输从MSB位还是LSB位开始:数据传输从MSB位开始
     SPI_InitStructure.SPI_CRCPolynomial = 7; // CRC值计算的多项式
-    SPI_Init(SPI3, &SPI_InitStructure); // 根据SPI_InitStruct中指定的参数初始化外设SPIx寄存器
+    SPI_Init(SPI2, &SPI_InitStructure); // 根据SPI_InitStruct中指定的参数初始化外设SPIx寄存器
 
-    SPI_Cmd(SPI3, ENABLE); // 使能SPI外设
+    SPI_NSSInternalSoftwareConfig(SPI2, SPI_NSSInternalSoft_Set); // 软件NSS保持高电平
+    SPI_Cmd(SPI2, ENABLE); // 使能SPI外设
 
-    DMA_DeInit(DMA1_Stream5);
+    DMA_DeInit(DMA1_Stream4);
 
-    while (DMA_GetCmdStatus(DMA1_Stream5) != DISABLE)
+    while (DMA_GetCmdStatus(DMA1_Stream4) != DISABLE)
     {
     } // 等待DMA可配置
 
     DMA_InitStructure.DMA_Channel = DMA_Channel_0;                   // 通道选择
-    DMA_InitStructure.DMA_PeripheralBaseAddr = (u32)&SPI3->DR;       // DMA外设地址
+    DMA_InitStructure.DMA_PeripheralBaseAddr = (u32)&SPI2->DR;       // DMA外设地址
     DMA_InitStructure.DMA_Memory0BaseAddr = (u32)pixelBuffer;        // DMA 存储器0地址
     DMA_InitStructure.DMA_DIR = DMA_DIR_MemoryToPeripheral;          // 存储器到外设模式
     DMA_InitStructure.DMA_BufferSize = Pixel_S1_NUM * 24;            // 数据传输量
@@ -92,15 +93,15 @@ void WS2812b_Configuration(void)
     DMA_InitStructure.DMA_FIFOThreshold = DMA_FIFOThreshold_Full;
     DMA_InitStructure.DMA_MemoryBurst = DMA_MemoryBurst_Single; // 存储器突发单次传输
     DMA_InitStructure.DMA_PeripheralBurst = DMA_PeripheralBurst_Single; // 外设突发单次传输
-    DMA_Init(DMA1_Stream5, &DMA_InitStructure);                         // 初始化DMA Stream
+    DMA_Init(DMA1_Stream4, &DMA_InitStructure);                         // 初始化DMA Stream
 
-    SPI_I2S_DMACmd(SPI3, SPI_I2S_DMAReq_Tx, ENABLE); // 使能SPI3的DMA发送
-    DMA_Cmd(DMA1_Stream5, DISABLE);                  // 关闭DMA传输
-    while (DMA_GetCmdStatus(DMA1_Stream5) != DISABLE)
+    SPI_I2S_DMACmd(SPI2, SPI_I2S_DMAReq_Tx, ENABLE); // 使能SPI2的DMA发送
+    DMA_Cmd(DMA1_Stream4, DISABLE);                  // 关闭DMA传输
+    while (DMA_GetCmdStatus(DMA1_Stream4) != DISABLE)
     {
     }                                                        // 确保DMA可以被设置
-    DMA_SetCurrDataCounter(DMA1_Stream5, Pixel_S1_NUM * 24); // 数据传输量
-    DMA_Cmd(DMA1_Stream5, ENABLE);
+    DMA_SetCurrDataCounter(DMA1_Stream4, Pixel_S1_NUM * 24); // 数据传输量
+    DMA_Cmd(DMA1_Stream4, ENABLE);
 
     delay_ms(1);
     RGB_BLACK(Pixel_S1_NUM); // RGB RESET
@@ -152,18 +153,18 @@ configuration information for the RGB pixel.
 void rgb_SendArray(void)
 {
 
-    if (DMA_GetFlagStatus(DMA1_Stream5, DMA_FLAG_TCIF5) != RESET)
-    { // 等待DMA1_Steam5传输完成
+    if (DMA_GetFlagStatus(DMA1_Stream4, DMA_FLAG_TCIF4) != RESET)
+    { // 等待DMA1_Stream4传输完成
         DMA_ClearFlag(
-            DMA1_Stream5,
-            DMA_FLAG_TCIF5); // 清除DMA1_Steam5传输完成标志，先预想DMA_FLAG_TCIF5的零，代表的是Channel
-        SPI_I2S_DMACmd(SPI3, SPI_I2S_DMAReq_Tx, ENABLE); // 使能SPI3的DMA发送
-        DMA_Cmd(DMA1_Stream5, DISABLE);                  // 关闭DMA传输
-        while (DMA_GetCmdStatus(DMA1_Stream5) != DISABLE)
+            DMA1_Stream4,
+            DMA_FLAG_TCIF4); // 清除DMA1_Stream4传输完成标志
+        SPI_I2S_DMACmd(SPI2, SPI_I2S_DMAReq_Tx, ENABLE); // 使能SPI2的DMA发送
+        DMA_Cmd(DMA1_Stream4, DISABLE);                  // 关闭DMA传输
+        while (DMA_GetCmdStatus(DMA1_Stream4) != DISABLE)
         {
         }                                                        // 确保DMA可以被设置
-        DMA_SetCurrDataCounter(DMA1_Stream5, Pixel_S1_NUM * 24); // 数据传输量
-        DMA_Cmd(DMA1_Stream5, ENABLE);                           // 开启DMA传输
+        DMA_SetCurrDataCounter(DMA1_Stream4, Pixel_S1_NUM * 24); // 数据传输量
+        DMA_Cmd(DMA1_Stream4, ENABLE);                           // 开启DMA传输
     }
 }
 

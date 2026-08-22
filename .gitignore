@@ -2,11 +2,14 @@
 # STM32 / Keil MDK Project
 # ==================================================
 
-# ---------- Keil build output ----------
-OBJ/
+# ---------- Keil 编译输出 (中间文件 & 目标文件) ----------
 Objects/
 Listings/
-
+OBJ/
+out/
+bin/
+build/
+obj/
 *.o
 *.obj
 *.d
@@ -19,29 +22,35 @@ Listings/
 *.bin
 *.dep
 
-# ---------- Keil temporary / user files ----------
+# ---------- Keil 用户个性化配置 (重点!) ----------
 *.uvguix.*
 *.uvgui.*
 *.bak
 *.tmp
 *.log
 
-# J-Link log
+# J-Link 日志
 JLinkLog.txt
 */JLinkLog.txt
 
-# ---------- VS Code / EIDE generated files ----------
+# ---------- VS Code / EIDE 插件生成 ----------
 vs/.cmsis/
 vs/.eide/
-
-# Claude/local AI settings
 vs/.claude/
+/.vscode/launch.json
+/.settings
+/.eide/log
+/.eide.usr.ctx.json
 
-# ---------- OS temporary files ----------
+# ---------- 操作系统临时文件 ----------
 .DS_Store
 Thumbs.db
 desktop.ini
 
-# ---------- Python cache, if scripts are added later ----------
+# ---------- Python (如有脚本) ----------
 __pycache__/
 *.pyc
+
+# ---------- EIDE 模板 ----------
+*.ept
+*.eide-template
