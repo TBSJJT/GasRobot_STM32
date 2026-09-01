@@ -13,6 +13,33 @@ static volatile short ros_command_y_mmps;
 static volatile short ros_command_z_mradps;
 static volatile u32 ros_command_sequence;
 
+/*
+ * USART3收发环形缓冲区。
+ * RX：中断写head，主循环读tail。
+ * TX：主循环写head，中断读tail。
+ */
+typedef struct
+{
+    u8 data[USART3_RX_BUFFER_SIZE];
+    volatile u16 head;
+    volatile u16 tail;
+} USART3_RX_RING;
+
+typedef struct
+{
+    u8 data[USART3_TX_BUFFER_SIZE];
+    volatile u16 head;
+    volatile u16 tail;
+} USART3_TX_RING;
+
+static USART3_RX_RING usart3_rx_ring;
+static USART3_TX_RING usart3_tx_ring;
+static volatile u32 usart3_rx_overflow_count;
+static volatile u32 usart3_tx_overflow_count;
+
+#define USART3_RX_NEXT(index) ((u16)(((index) + 1U) & (USART3_RX_BUFFER_SIZE - 1U)))
+#define USART3_TX_NEXT(index) ((u16)(((index) + 1U) & (USART3_TX_BUFFER_SIZE - 1U)))
+
 /* 解析协议中的大端有符号整数，返回 int16。 */
 static short Unpack_I16BE(const u8 *src)
 {
@@ -86,7 +113,14 @@ void uart3_init(u32 bound)
     usart.USART_BaudRate = bound;
     usart.USART_Mode = USART_Mode_Rx | USART_Mode_Tx;
     USART_Init(USART3, &usart);
+    usart3_rx_ring.head = 0U;
+    usart3_rx_ring.tail = 0U;
+    usart3_tx_ring.head = 0U;
+    usart3_tx_ring.tail = 0U;
+    usart3_rx_overflow_count = 0U;
+    usart3_tx_overflow_count = 0U;
     USART_ITConfig(USART3, USART_IT_RXNE, ENABLE);
+    USART_ITConfig(USART3, USART_IT_TXE, DISABLE);
     USART_Cmd(USART3, ENABLE);
 
     nvic.NVIC_IRQChannel = USART3_IRQn;
@@ -98,48 +132,119 @@ void uart3_init(u32 bound)
 
 void USART3_IRQHandler(void)
 {
-    static u8 count;
-    u8 byte;
-    u8 checksum = 0;
-    u8 i;
-    short x, y, z;
-
-    if (USART_GetITStatus(USART3, USART_IT_RXNE) == RESET)
-        return;
-    byte = (u8)USART_ReceiveData(USART3);
-
-    /* 接收帧：帧头 + X/Y/Z 三个 int16 + 校验和 + 帧尾，共 9 字节。 */
-    if (count == 0)
+    /* RXNE中断只搬运一个接收字节，不在中断中解析协议。 */
+    if (USART_GetITStatus(USART3, USART_IT_RXNE) != RESET)
     {
-        if (byte != FRAME_HEADER)
-            return;
-        Receive_Data.buffer[count++] = byte;
-        return;
+        u8 byte = (u8)USART_ReceiveData(USART3);
+        u16 next = USART3_RX_NEXT(usart3_rx_ring.head);
+
+        if (next != usart3_rx_ring.tail)
+        {
+            usart3_rx_ring.data[usart3_rx_ring.head] = byte;
+            usart3_rx_ring.head = next;
+        }
+        else
+        {
+            /* 缓冲区满时保留旧数据并丢弃新字节，便于诊断上层处理不及时。 */
+            usart3_rx_overflow_count++;
+        }
     }
 
-    Receive_Data.buffer[count++] = byte;
-    if (count < RECEIVE_DATA_SIZE)
-        return;
-    count = 0;
+    /* TXE中断从发送环形缓冲区取一个字节交给USART硬件。 */
+    if (USART_GetITStatus(USART3, USART_IT_TXE) != RESET)
+    {
+        if (usart3_tx_ring.tail != usart3_tx_ring.head)
+        {
+            USART_SendData(USART3, usart3_tx_ring.data[usart3_tx_ring.tail]);
+            usart3_tx_ring.tail = USART3_TX_NEXT(usart3_tx_ring.tail);
+        }
+        else
+        {
+            /* 缓冲区为空后必须关闭TXE中断，避免持续进入空中断。 */
+            USART_ITConfig(USART3, USART_IT_TXE, DISABLE);
+        }
+    }
+}
 
-    if (Receive_Data.buffer[8] != FRAME_TAIL)
-        return;
-    for (i = 1; i <= 6; i++)
-        checksum += Receive_Data.buffer[i];
-    if (checksum != Receive_Data.buffer[7])
-        return;
+/* 从接收环形缓冲区读取一个字节；无数据时立即返回。 */
+static u8 USART3_ReadByte(u8 *byte)
+{
+    if (usart3_rx_ring.head == usart3_rx_ring.tail)
+        return 0U;
 
-    x = Clamp_Command(Unpack_I16BE(&Receive_Data.buffer[1]), ROS_LINEAR_MAX_MMPS);
-    y = Clamp_Command(Unpack_I16BE(&Receive_Data.buffer[3]), ROS_LINEAR_MAX_MMPS);
-    z = Clamp_Command(Unpack_I16BE(&Receive_Data.buffer[5]), ROS_ANGULAR_MAX_MRADPS);
+    *byte = usart3_rx_ring.data[usart3_rx_ring.tail];
+    usart3_rx_ring.tail = USART3_RX_NEXT(usart3_rx_ring.tail);
+    return 1U;
+}
 
-    Move_X = x;
-    Move_Y = y;
-    Move_Z = z;
-    ros_command_x_mmps = x;
-    ros_command_y_mmps = y;
-    ros_command_z_mradps = z;
-    ros_command_sequence++;
+/*
+ * 在无效候选帧中寻找下一个帧头，并保留其后的已接收字节。
+ * 这样遇到噪声或丢字节后不必再等待完整的9字节周期才能恢复同步。
+ */
+static u8 USART3_ResyncFrame(u8 count)
+{
+    u8 start;
+    u8 i;
+
+    for (start = 1U; start < count; start++)
+    {
+        if (Receive_Data.buffer[start] == FRAME_HEADER)
+        {
+            for (i = start; i < count; i++)
+                Receive_Data.buffer[i - start] = Receive_Data.buffer[i];
+            return (u8)(count - start);
+        }
+    }
+    return 0U;
+}
+
+void USART3_ProcessRx(void)
+{
+    static u8 count;
+    u8 byte;
+    u8 checksum;
+    u8 i;
+    short x;
+    short y;
+    short z;
+    u32 primask;
+
+    while (USART3_ReadByte(&byte))
+    {
+        if (count == 0U && byte != FRAME_HEADER)
+            continue;
+
+        Receive_Data.buffer[count++] = byte;
+        if (count < RECEIVE_DATA_SIZE)
+            continue;
+
+        checksum = 0U;
+        for (i = 1U; i <= 6U; i++)
+            checksum += Receive_Data.buffer[i];
+
+        if (Receive_Data.buffer[8] != FRAME_TAIL || checksum != Receive_Data.buffer[7])
+        {
+            count = USART3_ResyncFrame(count);
+            continue;
+        }
+
+        x = Clamp_Command(Unpack_I16BE(&Receive_Data.buffer[1]), ROS_LINEAR_MAX_MMPS);
+        y = Clamp_Command(Unpack_I16BE(&Receive_Data.buffer[3]), ROS_LINEAR_MAX_MMPS);
+        z = Clamp_Command(Unpack_I16BE(&Receive_Data.buffer[5]), ROS_ANGULAR_MAX_MRADPS);
+        count = 0U;
+
+        /* 一次性提交完整命令快照，避免电机中断读到部分更新的数据。 */
+        primask = __get_PRIMASK();
+        __disable_irq();
+        Move_X = x;
+        Move_Y = y;
+        Move_Z = z;
+        ros_command_x_mmps = x;
+        ros_command_y_mmps = y;
+        ros_command_z_mradps = z;
+        ros_command_sequence++;
+        __set_PRIMASK(primask);
+    }
 }
 
 void ROS_Command_GetSnapshot(short *x_mmps, short *y_mmps, short *z_mradps, u32 *sequence)
@@ -220,14 +325,45 @@ void Data_transition(void)
     Move_Z_Show = wz_mradps;
 }
 
-void USART3_SEND(void)
+u8 USART3_SEND(void)
 {
+    u16 used;
+    u16 free_length;
+    u16 head;
     u8 i;
-    for (i = 0; i < SEND_DATA_SIZE; i++)
+    u32 primask = __get_PRIMASK();
+
+    /* 整帧入队：空间不足时不写入任何字节，避免产生残缺反馈帧。 */
+    __disable_irq();
+    head = usart3_tx_ring.head;
+    used = (u16)((head - usart3_tx_ring.tail) & (USART3_TX_BUFFER_SIZE - 1U));
+    free_length = (u16)(USART3_TX_BUFFER_SIZE - 1U - used);
+
+    if (free_length < SEND_DATA_SIZE)
     {
-        USART_SendData(USART3, Send_Data.buffer[i]);
-        while (USART_GetFlagStatus(USART3, USART_FLAG_TC) == RESET)
-        {
-        }
+        usart3_tx_overflow_count++;
+        __set_PRIMASK(primask);
+        return 0U;
     }
+
+    for (i = 0U; i < SEND_DATA_SIZE; i++)
+    {
+        usart3_tx_ring.data[head] = Send_Data.buffer[i];
+        head = USART3_TX_NEXT(head);
+    }
+
+    usart3_tx_ring.head = head;
+    USART_ITConfig(USART3, USART_IT_TXE, ENABLE);
+    __set_PRIMASK(primask);
+    return 1U;
+}
+
+u32 USART3_GetRxOverflowCount(void)
+{
+    return usart3_rx_overflow_count;
+}
+
+u32 USART3_GetTxOverflowCount(void)
+{
+    return usart3_tx_overflow_count;
 }

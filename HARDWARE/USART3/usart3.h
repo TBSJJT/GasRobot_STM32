@@ -8,6 +8,8 @@
 #define FRAME_TAIL 0x7D
 #define RECEIVE_DATA_SIZE 9U
 #define SEND_DATA_SIZE 23U
+#define USART3_RX_BUFFER_SIZE 128U
+#define USART3_TX_BUFFER_SIZE 128U
 
 #define ROS_LINEAR_MAX_MMPS 500
 #define ROS_ANGULAR_MAX_MRADPS 1200
@@ -33,8 +35,11 @@ extern RECEIVE_DATA Receive_Data;
 
 void uart3_init(u32 bound);
 void USART3_IRQHandler(void);
+void USART3_ProcessRx(void);
 void ROS_Command_GetSnapshot(short *x_mmps, short *y_mmps, short *z_mradps, u32 *sequence);
 void Data_transition(void);
-void USART3_SEND(void);
+u8 USART3_SEND(void);
+u32 USART3_GetRxOverflowCount(void);
+u32 USART3_GetTxOverflowCount(void);
 
 #endif

@@ -98,6 +98,12 @@ int main(void)
     {
         Watchdog_Feed();
 
+        /*
+         * 在中断外解析USART3接收字节。
+         * RXNE中断只负责将字节写入环形缓冲区，避免在中断中组帧和校验。
+         */
+        USART3_ProcessRx();
+
         /* 按键切换显示页和控制模式。 */
         if (KEY_Scan(0))
         {
@@ -140,7 +146,8 @@ int main(void)
         if (Task_Take(&task_flag_20ms))
         {
             Data_transition();
-            USART3_SEND();
+            /* 非阻塞入队，实际字节由USART3 TXE中断发送。 */
+            (void)USART3_SEND();
         }
 
         /* 100 ms：更新电池电压和 OLED，避免显示操作阻塞实时控制。 */
