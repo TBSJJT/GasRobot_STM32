@@ -430,11 +430,6 @@
               <FilePath>..\HARDWARE\SPI\spi.c</FilePath>
             </File>
             <File>
-              <FileName>USART_HMI.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\HARDWARE\USART_HMI\USART_HMI.c</FilePath>
-            </File>
-            <File>
               <FileName>usart1_bluetooth.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\HARDWARE\USART1_Bluetooth\usart1_bluetooth.c</FilePath>
@@ -460,11 +455,6 @@
               <FilePath>..\HARDWARE\WATCHDOG\watchdog.c</FilePath>
             </File>
             <File>
-              <FileName>DataScope_DP.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\HARDWARE\DataScope_DP\DataScope_DP.c</FilePath>
-            </File>
-            <File>
               <FileName>enc.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\HARDWARE\ENC\enc.c</FilePath>
@@ -483,11 +473,6 @@
               <FileName>usart3.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\HARDWARE\USART3\usart3.c</FilePath>
-            </File>
-            <File>
-              <FileName>uart4_NRF.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\HARDWARE\UART4-NRF\uart4_NRF.c</FilePath>
             </File>
             <File>
               <FileName>icm20602.c</FileName>

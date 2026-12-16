@@ -1,42 +1,28 @@
 /*
  * 文件：control.c
- * 作用：执行底盘任务调度、麦克纳姆轮运动学、速度 PI 和遥控航向保持。
-
+ * 作用：执行 5 ms 电机硬实时闭环、四驱橡胶轮滑移转向运动学、
+ *       带低速死区补偿的增量式 PI 控制器、蓝牙差速遥控（带 PD 航向保持）及任务节拍生成。
  */
 
 #include "control.h"
 
-/*
- * 实车标定系数。
- * 第一阶段全部设为 1.0，先验证单位和运动方向。
- * 完成直行、横移和旋转标定后再修改。
- */
-#define VX_CALIBRATION (20.0f / 19.1f)
-#define VY_CALIBRATION (20.0f / 19.0f)
-#define VZ_CALIBRATION (180.0f / 173.4f)
+#define VX_CALIBRATION 1.0f
+#define VZ_CALIBRATION 1.0f
 
-/*
- * 遥控平移时的航向保持参数。
- * Yaw、Gyro_z 分别使用度和度/秒；Drive_Motor() 的角速度输入使用弧度/秒。
- * 若架空车轮测试时发现修正量会放大航向误差，可将 REMOTE_HEADING_POLARITY 改为 1.0f。
- */
 #define DEG_TO_RAD (3.14159265f / 180.0f)
-#define REMOTE_HEADING_MAX_WZ_RADPS 0.30f
+#define REMOTE_HEADING_MAX_WZ_RADPS 0.35f
 #define REMOTE_HEADING_DEADBAND_DEG 0.50f
-#define REMOTE_HEADING_POLARITY -1.0f
+#define REMOTE_HEADING_POLARITY 1.0f
 #define BLUETOOTH_SPEED_LEVEL_MAX 4U
-#define BLUETOOTH_SPEED_MIN_MMPS 120U
-#define BLUETOOTH_SPEED_STEP_MMPS 40U
+#define BLUETOOTH_SPEED_MIN_MMPS 150U
+#define BLUETOOTH_SPEED_STEP_MMPS 50U
+
 #define STATIONARY_ENCODER_LIMIT 2
-#define STATIONARY_TARGET_LIMIT 0.5f
+#define STATIONARY_TARGET_LIMIT 0.25f
 
-static u8 remote_heading_hold_active = 0;// 遥控平移航向保持状态标志
-Smooth_Control smooth_control; // 平滑控制中间变量，全向移动小车专用
+static u8 remote_heading_hold_active = 0U;
 Motor_parameter MOTOR_A, MOTOR_B, MOTOR_C, MOTOR_D;
-u8 Gyro_flash_flag = 1; // 陀螺仪零点漂移刷新标志
-extern u32 calib_sample_count;// 编码器累计采样数，用于里程统计和 ROS2 反馈
 
-/* 目标速度和四轮编码器同时接近零，才允许 IMU 进入静止校零。 */
 static u8 Chassis_Stationary_Hint(void)
 {
     if (MOTOR_A.Target < -STATIONARY_TARGET_LIMIT || MOTOR_A.Target > STATIONARY_TARGET_LIMIT ||
@@ -57,7 +43,7 @@ static u8 Chassis_Stationary_Hint(void)
 
     return 1U;
 }
-/* 蓝牙控制线速度 */
+
 static u16 Bluetooth_LinearSpeedMmps(void)
 {
     u8 level = Bluetooth_Speed_Level;
@@ -65,12 +51,15 @@ static u16 Bluetooth_LinearSpeedMmps(void)
         level = BLUETOOTH_SPEED_LEVEL_MAX;
     return (u16)(BLUETOOTH_SPEED_MIN_MMPS + level * BLUETOOTH_SPEED_STEP_MMPS);
 }
-/* 蓝牙控制角速度 */
+
 static float Bluetooth_TurnSpeedRadps(void)
 {
-    return 0.5f + 0.125f * Bluetooth_Speed_Level;
+    u8 level = Bluetooth_Speed_Level;
+    if (level > BLUETOOTH_SPEED_LEVEL_MAX)
+        level = BLUETOOTH_SPEED_LEVEL_MAX;
+    return 0.60f + 0.15f * (float)level;
 }
-/* 角度归一化到 [-180, 180) */
+
 static float Wrap_Angle_180(float angle_deg)
 {
     while (angle_deg > 180.0f)
@@ -79,13 +68,13 @@ static float Wrap_Angle_180(float angle_deg)
         angle_deg += 360.0f;
     return angle_deg;
 }
-/* 重置遥控航向保持 */
+
 static void Remote_Heading_Reset(void)
 {
     Yaw_set = Yaw;
-    remote_heading_hold_active = 0;
+    remote_heading_hold_active = 0U;
 }
-/* pd航向修正 */
+
 static float Remote_Heading_Correction(void)
 {
     float yaw_error_deg;
@@ -93,25 +82,23 @@ static float Remote_Heading_Correction(void)
     float gyro_z_radps;
     float wz_correction;
 
-    /* 每次开始平移时锁存当前航向，作为本次直行参考。 */
-    if (remote_heading_hold_active == 0)
+    if (remote_heading_hold_active == 0U)
     {
         Yaw_set = Yaw;
-        remote_heading_hold_active = 1;
+        remote_heading_hold_active = 1U;
     }
-    /* 限幅 */
+
     yaw_error_deg = Wrap_Angle_180(Yaw_set - Yaw);
     if ((yaw_error_deg > -REMOTE_HEADING_DEADBAND_DEG) &&
         (yaw_error_deg < REMOTE_HEADING_DEADBAND_DEG))
     {
         yaw_error_deg = 0.0f;
     }
-    /* 弧度转换 */
+
     yaw_error_rad = yaw_error_deg * DEG_TO_RAD;
     gyro_z_radps = Gyro_z * DEG_TO_RAD;
-    /* PD控制器 */
     wz_correction = REMOTE_HEADING_POLARITY * (Yaw_Kp * yaw_error_rad - Yaw_Kd * gyro_z_radps);
-    /* 限幅 */
+
     if (wz_correction > REMOTE_HEADING_MAX_WZ_RADPS)
         wz_correction = REMOTE_HEADING_MAX_WZ_RADPS;
     else if (wz_correction < -REMOTE_HEADING_MAX_WZ_RADPS)
@@ -119,7 +106,78 @@ static float Remote_Heading_Correction(void)
 
     return wz_correction;
 }
-/* imu 10ms任务，获取陀螺仪和加速度计数据，更新四元数姿态。*/
+
+/*
+ * 蓝牙（USART1）橡胶轮滑移转向遥控映射：
+ *   1 (A): 前进（自动启用 IMU 直线航向保持）
+ *   2 (B): 右前弧线转弯
+ *   3 (C) / 10 (J): 原地右转
+ *   4 (D): 右后弧线倒车
+ *   5 (E): 后退（自动启用 IMU 直线航向保持）
+ *   6 (F): 左后弧线倒车
+ *   7 (G) / 9 (I): 原地左转
+ *   8 (H): 左前弧线转弯
+ *   X/Y 调速度，K/L 减小/增大弧线半径，M 恢复默认半径。原地转速仍随速度档位变化。
+ *   R 切 ROS2 模式，T 切蓝牙模式，Q 一键切换 ROS2<->蓝牙，O 切换 OLED 主页/PI 调试页。
+ *   0 (Z): 停车
+ */
+void Bluetooth_Skid_Control(void)
+{
+    float speed_mps = (float)Bluetooth_LinearSpeedMmps() * 0.001f;
+    float turn_radps = Bluetooth_TurnSpeedRadps();
+    const u16 radius_mm = Bluetooth_Radius_Mm;
+    const float arc_radps = speed_mps * 1000.0f / (float)radius_mm;
+    float vx_mps = 0.0f;
+    float wz_radps = 0.0f;
+    u8 straight_hold = 0U;
+
+    switch (Usart1_control_flag)
+    {
+    case 1: /* A：直线前进 */
+        vx_mps = speed_mps;
+        straight_hold = 1U;
+        break;
+    case 2: /* B：右前转弯 */
+        vx_mps = speed_mps;
+        wz_radps = -arc_radps;
+        break;
+    case 3:  /* C：右转 */
+    case 10: /* J：右转 */
+        wz_radps = -turn_radps;
+        break;
+    case 4: /* D：右后倒车 */
+        vx_mps = -speed_mps;
+        wz_radps = arc_radps;
+        break;
+    case 5: /* E：直线后退 */
+        vx_mps = -speed_mps;
+        straight_hold = 1U;
+        break;
+    case 6: /* F：左后倒车 */
+        vx_mps = -speed_mps;
+        wz_radps = -arc_radps;
+        break;
+    case 7: /* G：左转 */
+    case 9: /* I：左转 */
+        wz_radps = turn_radps;
+        break;
+    case 8: /* H：左前转弯 */
+        vx_mps = speed_mps;
+        wz_radps = arc_radps;
+        break;
+    default:
+        break;
+    }
+
+    if (straight_hold)
+        wz_radps = Remote_Heading_Correction();
+    else
+        Remote_Heading_Reset();
+
+    Drive_Twist(vx_mps, wz_radps);
+}
+
+/* 10 ms (100 Hz) IMU 任务：读取 ICM20602 六轴与温度，更新零偏卡尔曼与 Mahony 四元数姿态。 */
 void IMU_Task_10ms(float dt_s)
 {
     get_icm20602_motion6_simspi();
@@ -128,7 +186,6 @@ void IMU_Task_10ms(float dt_s)
                           icm_temperature_c, dt_s, Chassis_Stationary_Hint(), &Gyro_x, &Gyro_y,
                           &Gyro_z);
 
-    /* 将在线估计零偏同步给显示与遥测模块，避免各模块使用不同零偏。 */
     icm_gyro_bias_x = IMU_BiasKalman_GetBiasX();
     icm_gyro_bias_y = IMU_BiasKalman_GetBiasY();
     icm_gyro_bias_z = IMU_BiasKalman_GetBiasZ();
@@ -141,39 +198,31 @@ void IMU_Task_10ms(float dt_s)
 }
 
 /*
- * 1 ms中断调度入口。每5 ms执行编码器、指令超时、运动学、PI和PWM；
- * IMU、遥测、ADC与OLED由10/20/100 ms主循环任务处理。
+ * TIM7 1 kHz 硬件定时中断调度：
+ *   - 每 5 ms (200 Hz)：编码器采样 -> 模式切换/超时保护 -> ROS2 或蓝牙控制 -> PI -> PWM
+ *   - 每 10 ms (100 Hz)：置位 task_flag_10ms
+ *   - 每 100 ms (10 Hz)：置位 task_flag_100ms
  */
 void Data_collection(void)
 {
-    /* ROS 速度命令在 5 ms 控制周期之间保持，直到收到新命令、超时或切换模式。 */
-    static short auto_cmd_x_mmps;
-    static short auto_cmd_y_mmps;
-    static short auto_cmd_z_mradps;
+    static ROS_CommandSnapshot active_cmd;
     static u32 last_ros_command_sequence;
     static u16 ros_command_age_ms = ROS_COMMAND_TIMEOUT_MS;
+    static u8 last_mode_choose = 0xFFU;
 
     static u8 time_5ms;
     static u8 time_10ms;
-    static u8 time_20ms;
     static u8 time_100ms;
-    static u8 last_mode_choose = 0xFF;
-    static u8 last_movement_choose = 0xFF;
 
-    short received_x_mmps;
-    short received_y_mmps;
-    short received_z_mradps;
-    u32 received_sequence;
+    ROS_CommandSnapshot snap;
 
     system_time_ms++;
     time_5ms++;
     time_10ms++;
-    time_20ms++;
     time_100ms++;
 
     if (time_5ms >= 5U)
     {
-        /* 读取本周期的四轮编码器增量；符号已统一到底盘坐标系。 */
         MOTOR_A.Encoder = Read_Encoder(5);
         MOTOR_B.Encoder = -Read_Encoder(4);
         MOTOR_C.Encoder = -Read_Encoder(3);
@@ -185,16 +234,12 @@ void Data_collection(void)
         Encoder_Right_Back += MOTOR_D.Encoder;
         calib_sample_count++;
 
-        /* 原子获取 USART3 中断最近接收的 ROS 速度命令。 */
-        ROS_Command_GetSnapshot(&received_x_mmps, &received_y_mmps, &received_z_mradps,
-                                &received_sequence);
+        ROS_Command_GetSnapshot(&snap);
 
-        if (received_sequence != last_ros_command_sequence)
+        if (snap.sequence != last_ros_command_sequence)
         {
-            auto_cmd_x_mmps = received_x_mmps;
-            auto_cmd_y_mmps = received_y_mmps;
-            auto_cmd_z_mradps = received_z_mradps;
-            last_ros_command_sequence = received_sequence;
+            active_cmd = snap;
+            last_ros_command_sequence = snap.sequence;
             ros_command_age_ms = 0U;
         }
         else if (ros_command_age_ms < ROS_COMMAND_TIMEOUT_MS)
@@ -204,55 +249,55 @@ void Data_collection(void)
                 ros_command_age_ms = ROS_COMMAND_TIMEOUT_MS;
         }
 
-        /* 切换控制源或底盘模型后清空旧命令，必须等待一帧新的 ROS 命令。 */
-        if (last_mode_choose != mode_choose || last_movement_choose != Movement_choose)
+        /* 切换 ROS / 蓝牙模式时清空旧指令并重置航向锁存，防突跳 */
+        if (last_mode_choose != mode_choose)
         {
             Remote_Heading_Reset();
-            auto_cmd_x_mmps = 0;
-            auto_cmd_y_mmps = 0;
-            auto_cmd_z_mradps = 0;
+            Usart1_control_flag = 0U;
             ros_command_age_ms = ROS_COMMAND_TIMEOUT_MS;
-            last_ros_command_sequence = received_sequence;
+            last_ros_command_sequence = snap.sequence;
             last_mode_choose = mode_choose;
-            last_movement_choose = Movement_choose;
         }
 
         if (mode_choose)
         {
-            /* ROS 命令超时后目标速度强制归零，防止通信中断时继续运动。 */
             if (ros_command_age_ms < ROS_COMMAND_TIMEOUT_MS)
             {
-                Drive_Motor(auto_cmd_x_mmps / 1000.0f, -auto_cmd_y_mmps / 1000.0f,
-                            auto_cmd_z_mradps / 1000.0f);
+                USART3_SetCmdActiveFlag(1U);
+                active_cmd_mode = active_cmd.mode;
+                if (active_cmd.mode == ROS_CMD_MODE_WHEEL)
+                {
+                    Drive_Wheel_Speeds((float)active_cmd.vl_mmps * 0.001f,
+                                       (float)active_cmd.vr_mmps * 0.001f);
+                }
+                else
+                {
+                    Drive_Twist((float)active_cmd.vx_mmps * 0.001f,
+                                (float)active_cmd.wz_mradps * 0.001f);
+                }
             }
             else
             {
-                Drive_Motor(0.0f, 0.0f, 0.0f);
+                USART3_SetCmdActiveFlag(0U);
+                Drive_Wheel_Speeds(0.0f, 0.0f);
             }
-        }
-        else if (Movement_choose)
-        {
-            Bluetooth_Mec_transform();
         }
         else
         {
-            Bluetooth_Akm_transform();
+            /* 蓝牙遥控模式（此时 100 Hz 串口遥测照常上传，方便蓝牙手驾造滑移数据时在 3588 端直接录 bag！） */
+            USART3_SetCmdActiveFlag(Usart1_control_flag != 0U ? 1U : 0U);
+            Bluetooth_Skid_Control();
         }
 
-        Set_Pwm(MOTOR_A.Motor_Pwm, MOTOR_B.Motor_Pwm, MOTOR_C.Motor_Pwm, MOTOR_D.Motor_Pwm);
+        Set_Pwm((int)MOTOR_A.Motor_Pwm, (int)MOTOR_B.Motor_Pwm, (int)MOTOR_C.Motor_Pwm,
+                (int)MOTOR_D.Motor_Pwm);
         time_5ms = 0U;
     }
 
-    /* 非实时任务只置标志，实际工作放到主循环，缩短中断执行时间。 */
     if (time_10ms >= 10U)
     {
         task_flag_10ms = 1U;
         time_10ms = 0U;
-    }
-    if (time_20ms >= 20U)
-    {
-        task_flag_20ms = 1U;
-        time_20ms = 0U;
     }
     if (time_100ms >= 100U)
     {
@@ -261,219 +306,20 @@ void Data_collection(void)
     }
 }
 
-/**************************************************************************
-函数功能: 1ms定时中断控制整个系统运行(TIM7)
-入口参数：无
-返回  值：无
-**************************************************************************/
 void TIM7_IRQHandler(void)
 {
-    if (TIM_GetITStatus(TIM7, TIM_IT_Update) == SET) // TIM7 每 1 ms 产生一次更新中断
+    if (TIM_GetITStatus(TIM7, TIM_IT_Update) == SET)
     {
-        time_show_control += 1;                     // 累计系统运行时间
-        Data_collection();                          // 驱动 5/10/20/100 ms 分时任务
-        TIM_ClearITPendingBit(TIM7, TIM_IT_Update); // 清除中断标志
-    }
-}
-/**************************************************************************
-函数功能：串口屏控制函数  （切换页面  显示数据  步进电机控制  舵机控制等）
-入口参数：无
-返回  值：无
-**************************************************************************/
-void HMI_control()
-{
-
-    /********************页面切换***************/
-    if (HMI_Res == 0 && Res_Flag == 1)
-    { // 切换主页
-        HMISends("page 0");
-        HMISendb(0xFF);
-        HMI_DATA_flag = 0;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 1 && Res_Flag == 1)
-    { // 切换系统控制页面
-        HMISends("page 1");
-        HMISendb(0xFF);
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 2 && Res_Flag == 1)
-    { // 切换系统数据页面
-        HMISends("page 2");
-        HMISendb(0xFF);
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 3 && Res_Flag == 1)
-    { // 切换密码登录界面
-        HMISends("page 3");
-        HMISendb(0xFF);
-        HMI_Cell_Con("n0", "val", rand_num % 10);
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 4 && Res_Flag == 1)
-    { // 切换系统控制页面
-        HMISends("page 4");
-        HMISendb(0xFF);
-        HMI_Cell_Con("sw0", "val", LED0);
-        HMI_Cell_Con("sw1", "val", LED1);
-        HMI_Cell_Con("sw2", "val", BEEP);
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 5 && Res_Flag == 1)
-    { // 串口屏设置页面
-        HMISends("page 5");
-        HMISendb(0xFF);
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 6 && Res_Flag == 1)
-    { // ROS控制页面
-        HMISends("page 6");
-        HMISendb(0xFF);
-        HMI_Cell_Con("sw0", "val", !mode_choose);
-        HMI_Cell_Con("sw1", "val", !Movement_choose);
-        HMI_Cell_Con("n0", "val", Bluetooth_LinearSpeedMmps());
-        // HMI_Music(1,12,0);
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 7 && Res_Flag == 1)
-    { // STM32数据显示页面
-        HMISends("page 7");
-        HMISendb(0xFF);
-        HMI_DATA_flag = 1;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 8 && Res_Flag == 1)
-    { // WS2812 灯光控制页面
-        HMISends("page 8");
-        HMISendb(0xFF);
-        Res_Flag = 0;
-    }
-
-    else if (HMI_Res == 170 && Res_Flag == 1)
-    { // 管理员权限已获取
-        Pass_flag = 1;
-        HMISends("page 0");
-        HMISendb(0xFF);
-        HMI_Cell_Con("passflag", "val", Pass_flag);
-        Res_Flag = 0;
-    }
-    /********************页面4系统外设操控***************/
-    else if (HMI_Res == 16 && Res_Flag == 1)
-    { // LED0
-        LED0 = !LED0;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 17 && Res_Flag == 1)
-    { // LED1
-        LED1 = !LED1;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 18 && Res_Flag == 1)
-    { // BEEP
-        BEEP = !BEEP;
-        Res_Flag = 0;
-    }
-
-    /********************页面6ROS控制界面*******************/
-    else if (HMI_Res == 32 && Res_Flag == 1)
-    { // mode_choose改变
-        mode_choose = !mode_choose;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 33 && Res_Flag == 1)
-    {
-        if (Bluetooth_Speed_Level < BLUETOOTH_SPEED_LEVEL_MAX)
-            Bluetooth_Speed_Level++;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 34 && Res_Flag == 1)
-    {
-        if (Bluetooth_Speed_Level > 0)
-            Bluetooth_Speed_Level--;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 35 && Res_Flag == 1)
-    { // MEC->AKC or AKC->MEC
-        Movement_choose = !Movement_choose;
-        Res_Flag = 0;
-    }
-    /********************页面7数据显示******************/
-    else if (HMI_Res == 7 && HMI_DATA_flag == 1)
-    {
-        HMI_Cell_Con("n0", "val", Move_X_Show);
-        HMI_Cell_Con("n1", "val", Move_Y_Show);
-        HMI_Cell_Con("n2", "val", Move_Z_Show);
-    }
-
-    /********************页面8：WS2812 灯光控制********************/
-
-    else if (HMI_Res == 48 && Res_Flag == 1)
-    {
-        ws2812_color = 0;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 49 && Res_Flag == 1)
-    {
-        ws2812_color = 1;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 50 && Res_Flag == 1)
-    {
-        ws2812_color = 2;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 51 && Res_Flag == 1)
-    {
-        ws2812_color = 3;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 52 && Res_Flag == 1)
-    {
-        ws2812_color = 4;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 53 && Res_Flag == 1)
-    {
-        ws2812_color = 5;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 54 && Res_Flag == 1)
-    {
-        ws2812_color = 6;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 55 && Res_Flag == 1)
-    {
-        ws2812_color = 7;
-        Res_Flag = 0;
-    }
-    else if (HMI_Res == 56 && Res_Flag == 1)
-    {
-        ws2812_mode = !ws2812_mode;
-        Res_Flag = 0;
+        Data_collection();
+        TIM_ClearITPendingBit(TIM7, TIM_IT_Update);
     }
 }
 
-/**************************************************************************
-函数功能：绝对值函数
-入口参数：int
-返回  值：unsigned int
-**************************************************************************/
 int myabs(int a)
 {
-    int temp;
-    if (a < 0)
-        temp = -a;
-    else
-        temp = a;
-    return temp;
+    return (a < 0) ? -a : a;
 }
 
-/**************************************************************************
-函数功能：限幅四路 PWM，并根据符号设置各电机方向。
-入口参数：四路带符号 PWM，范围最终限制在 ±MOTOR_PWM_LIMIT。
-返回值  ：无。
-**************************************************************************/
 void Set_Pwm(int motor_a, int motor_b, int motor_c, int motor_d)
 {
     if (motor_a > MOTOR_PWM_LIMIT)
@@ -493,28 +339,24 @@ void Set_Pwm(int motor_a, int motor_b, int motor_c, int motor_d)
     if (motor_d < -MOTOR_PWM_LIMIT)
         motor_d = -MOTOR_PWM_LIMIT;
 
-    // A 电机方向与占空比
     if (motor_a < 0)
         AIN2 = 0, AIN1 = 1;
     else
         AIN2 = 1, AIN1 = 0;
     PWMA = myabs(motor_a);
 
-    // B 电机方向与占空比
     if (motor_b < 0)
         BIN2 = 0, BIN1 = 1;
     else
         BIN2 = 1, BIN1 = 0;
     PWMB = myabs(motor_b);
 
-    // C 电机安装方向与 A/B 相反，因此方向判断符号相反
     if (motor_c > 0)
         CIN2 = 0, CIN1 = 1;
     else
         CIN2 = 1, CIN1 = 0;
     PWMC = myabs(motor_c);
 
-    // D 电机安装方向与 A/B 相反，因此方向判断符号相反
     if (motor_d > 0)
         DIN2 = 0, DIN1 = 1;
     else
@@ -522,329 +364,88 @@ void Set_Pwm(int motor_a, int motor_b, int motor_c, int motor_d)
     PWMD = myabs(motor_d);
 }
 
-/**************************************************************************
-函数功能：蓝牙指令控制小车麦克纳姆轮移动
-入口参数：无
-返回  值：无
-**************************************************************************/
-void Bluetooth_Mec_transform(void)
+static int Incremental_PI_WithDeadzone(float encoder, float target, float *pi_pwm, float *last_bias)
 {
-    float speed_mps = Bluetooth_LinearSpeedMmps() / 1000.0f;
-    float vx_mps = 0.0f;
-    float vy_mps = 0.0f;
-    float wz_radps = 0.0f;
-    u8 command = Usart1_control_flag;
-    u8 translation_command = 0;
+    float bias;
+    float ff;
+    float total;
+    float max_pi;
 
-    switch (command)
+    if ((target > -0.05f) && (target < 0.05f))
     {
-    case 1: /* A：前进 */
-        vx_mps = speed_mps;
-        translation_command = 1;
-        break;
-
-    case 2: /* B：右前方 */
-        vx_mps = 0.5f * speed_mps;
-        vy_mps = 0.5f * speed_mps;
-        translation_command = 1;
-        break;
-
-    case 3: /* C：右移 */
-        vy_mps = speed_mps;
-        translation_command = 1;
-        break;
-
-    case 4: /* D：右后方 */
-        vx_mps = -0.5f * speed_mps;
-        vy_mps = 0.5f * speed_mps;
-        translation_command = 1;
-        break;
-
-    case 5: /* E：后退 */
-        vx_mps = -speed_mps;
-        translation_command = 1;
-        break;
-
-    case 6: /* F：左后方 */
-        vx_mps = -0.5f * speed_mps;
-        vy_mps = -0.5f * speed_mps;
-        translation_command = 1;
-        break;
-
-    case 7: /* G：左移 */
-        vy_mps = -speed_mps;
-        translation_command = 1;
-        break;
-
-    case 8: /* H：左前方 */
-        vx_mps = 0.5f * speed_mps;
-        vy_mps = -0.5f * speed_mps;
-        translation_command = 1;
-        break;
-
-    case 9: /* I：手动左转 */
-        wz_radps = Bluetooth_TurnSpeedRadps();
-        break;
-
-    case 10: /* J：手动右转 */
-        wz_radps = -Bluetooth_TurnSpeedRadps();
-        break;
-
-    default: /* 停车或无效指令 */
-        break;
-    }
-
-    if (translation_command)
-    {
-        wz_radps = Remote_Heading_Correction();
-    }
-    else
-    {
-        /* 停车或手动转向时更新下一次平移的参考航向。 */
-        Remote_Heading_Reset();
-    }
-
-    Drive_Motor(vx_mps, vy_mps, wz_radps);
-}
-
-/**************************************************************************
-函数功能：蓝牙指令模拟小车阿克曼移动
-入口参数：无
-返回  值：无
-**************************************************************************/
-void Bluetooth_Akm_transform(void)
-{
-    float speed_mps = Bluetooth_LinearSpeedMmps() / 1000.0f;
-    float turn_radps = Bluetooth_TurnSpeedRadps();
-
-    switch (Usart1_control_flag)
-    {
-    case 1:
-        Drive_Motor(speed_mps, 0.0f, 0.0f);
-        break;
-    case 3:
-        Drive_Motor(0.0f, 0.0f, -turn_radps);
-        break;
-    case 5:
-        Drive_Motor(-speed_mps, 0.0f, 0.0f);
-        break;
-    case 7:
-        Drive_Motor(0.0f, 0.0f, turn_radps);
-        break;
-    default:
-        Drive_Motor(0.0f, 0.0f, 0.0f);
-        break;
-    }
-}
-
-/**************************************************************************
-函数功能：增量式PI控制器
-入口参数：编码器测量值(实际速度)，目标速度
-返回  值：电机PWM
-根据增量式离散PID公式
-pwm+=Kp[e（k）-e(k-1)]+Ki*e(k)+Kd[e(k)-2e(k-1)+e(k-2)]
-e(k)代表本次偏差
-e(k-1)代表上一次的偏差  以此类推
-pwm代表增量输出
-在我们的速度控制闭环系统里面，只使用PI控制
-pwm+=Kp[e（k）-e(k-1)]+Ki*e(k)
-**************************************************************************/
-int Incremental_PI_A(float Encoder, float Target)
-{
-    static float Bias, Pwm, Last_bias;
-    if ((Target > -0.01f) && (Target < 0.01f))
-    {
-        Bias = Pwm = Last_bias = 0.0f;
+        *pi_pwm = 0.0f;
+        *last_bias = 0.0f;
         return 0;
     }
-    Bias = Target - Encoder; // 当前速度偏差
-    Bias *= 0.5f;            // 适配 TIM12 编码器计数翻倍，保持实际 PI 增益不变
-    Pwm += Velocity_KP * (Bias - Last_bias) + Velocity_KI * Bias;
-    if (Pwm > MOTOR_PWM_LIMIT)
-        Pwm = MOTOR_PWM_LIMIT;
-    if (Pwm < -MOTOR_PWM_LIMIT)
-        Pwm = -MOTOR_PWM_LIMIT;
-    Last_bias = Bias; // 保存上一次偏差
-    return Pwm;
-}
-int Incremental_PI_B(float Encoder, float Target)
-{
-    static float Bias, Pwm, Last_bias;
-    if ((Target > -0.01f) && (Target < 0.01f))
-    {
-        Bias = Pwm = Last_bias = 0.0f;
-        return 0;
-    }
-    Bias = Target - Encoder; // 当前速度偏差
-    Bias *= 0.5f;            // 适配 TIM12 编码器计数翻倍，保持实际 PI 增益不变
-    Pwm += Velocity_KP * (Bias - Last_bias) + Velocity_KI * Bias;
-    if (Pwm > MOTOR_PWM_LIMIT)
-        Pwm = MOTOR_PWM_LIMIT;
-    if (Pwm < -MOTOR_PWM_LIMIT)
-        Pwm = -MOTOR_PWM_LIMIT;
-    Last_bias = Bias; // 保存上一次偏差
-    return Pwm;
-}
-int Incremental_PI_C(float Encoder, float Target)
-{
-    static float Bias, Pwm, Last_bias;
-    if ((Target > -0.01f) && (Target < 0.01f))
-    {
-        Bias = Pwm = Last_bias = 0.0f;
-        return 0;
-    }
-    Bias = Target - Encoder; // 当前速度偏差
-    Bias *= 0.5f;            // 适配 TIM12 编码器计数翻倍，保持实际 PI 增益不变
-    Pwm += Velocity_KP * (Bias - Last_bias) + Velocity_KI * Bias;
-    if (Pwm > MOTOR_PWM_LIMIT)
-        Pwm = MOTOR_PWM_LIMIT;
-    if (Pwm < -MOTOR_PWM_LIMIT)
-        Pwm = -MOTOR_PWM_LIMIT;
-    Last_bias = Bias; // 保存上一次偏差
-    return Pwm;
-}
-int Incremental_PI_D(float Encoder, float Target)
-{
-    static float Bias, Pwm, Last_bias;
-    if ((Target > -0.01f) && (Target < 0.01f))
-    {
-        Bias = Pwm = Last_bias = 0.0f;
-        return 0;
-    }
-    Bias = Target - Encoder; // 当前速度偏差
-    Bias *= 0.5f;            // 适配 TIM12 编码器计数翻倍，保持实际 PI 增益不变
-    Pwm += Velocity_KP * (Bias - Last_bias) + Velocity_KI * Bias;
-    if (Pwm > MOTOR_PWM_LIMIT)
-        Pwm = MOTOR_PWM_LIMIT;
-    if (Pwm < -MOTOR_PWM_LIMIT)
-        Pwm = -MOTOR_PWM_LIMIT;
-    Last_bias = Bias; // 保存上一次偏差
-    return Pwm;
+
+    bias = (target - encoder) * 0.5f;
+    *pi_pwm += Velocity_KP * (bias - *last_bias) + Velocity_KI * bias;
+    *last_bias = bias;
+
+    max_pi = (float)MOTOR_PWM_LIMIT - MOTOR_DEADZONE_PWM;
+    if (*pi_pwm > max_pi)
+        *pi_pwm = max_pi;
+    else if (*pi_pwm < -max_pi)
+        *pi_pwm = -max_pi;
+
+    ff = (target > 0.0f) ? MOTOR_DEADZONE_PWM : -MOTOR_DEADZONE_PWM;
+    total = *pi_pwm + ff;
+
+    if (total > (float)MOTOR_PWM_LIMIT)
+        total = (float)MOTOR_PWM_LIMIT;
+    else if (total < -(float)MOTOR_PWM_LIMIT)
+        total = -(float)MOTOR_PWM_LIMIT;
+
+    return (int)total;
 }
 
-/**************************************************************************
-函数功能：获取角度 三种算法经过我们的调校，都非常理想
-入口参数：获取角度的算法 1：DMP  2：卡尔曼 3：互补滤波
-返回  值：无
-**************************************************************************/
-void Get_Angle(void)
+static int PI_WheelA(float encoder, float target)
 {
-    float Accel_X, Accel_Y, Accel_Z, Accel_Angle, Gyro_X, Gyro_Y, Gyro_Z;
-
-    Gyro_X = icm_gyro_x;
-    Gyro_Y = icm_gyro_y;
-    Gyro_Z = icm_gyro_z;
-    Accel_X = icm_acc_x;
-    Accel_Y = icm_acc_y;
-    Accel_Z = icm_acc_z;
-
-    if (Gyro_X > 32768)
-        Gyro_X -= 65536; // 数据类型转换  也可通过short强制类型转换
-    if (Gyro_Y > 32768)
-        Gyro_Y -= 65536; // 数据类型转换
-    if (Gyro_Z > 32768)
-        Gyro_Z -= 65536; // 数据类型转换
-    if (Accel_X > 32768)
-        Accel_X -= 65536; // 数据类型转换
-    if (Accel_Y > 32768)
-        Accel_Y -= 65536; // 数据类型转换
-    if (Accel_Z > 32768)
-        Accel_Z -= 65536; // 数据类型转换
-
-    Gyro_Balance = Gyro_X;                            // 更新平衡角速度
-    Accel_Angle = atan2(Accel_Y, Accel_Z) * 180 / PI; // 计算倾角
-    Gyro_X = Gyro_X / 131.0f;                         // 陀螺仪量程转换
-    Kalman_Filter(Accel_Angle, Gyro_X);               // 卡尔曼滤波
-    Angle_Balance_X = angle;                          // 更新平衡倾角
-    Gyro_Turn = Gyro_Z;                               // 更新转向角速度
-    Acceleration_Z = Accel_Z;                         // 更新Z轴加速度计
-
-    // Yijielvbo(Accel_Angle,Gyro_X);    										 //互补滤波
-    // Angle_Balance_X=angle;                                 //更新平衡倾角
+    static float pi_pwm, last_bias;
+    return Incremental_PI_WithDeadzone(encoder, target, &pi_pwm, &last_bias);
 }
-/* 对三轴目标速度做固定步长斜坡限制，避免目标值突变。 */
-void Smooth_control(float vx, float vy, float vz)
-{
-    static float Vx_Dis, Vy_Dis, Vz_Dis;
-    float step = 0.4;
-    Vx_Dis = smooth_control.VX - vx;
-    Vy_Dis = smooth_control.VY - vy;
-    Vz_Dis = smooth_control.VZ - vz;
 
-    if (Vx_Dis > 0.2f)
-        smooth_control.VX -= step;
-    else if (Vx_Dis < -0.2f)
-        smooth_control.VX += step;
-    if (Vy_Dis > 0.2f)
-        smooth_control.VY -= step;
-    else if (Vy_Dis < -0.2f)
-        smooth_control.VY += step;
-    if (Vz_Dis > 0.2f)
-        smooth_control.VZ -= step;
-    else if (Vz_Dis < -0.2f)
-        smooth_control.VZ += step;
+static int PI_WheelB(float encoder, float target)
+{
+    static float pi_pwm, last_bias;
+    return Incremental_PI_WithDeadzone(encoder, target, &pi_pwm, &last_bias);
 }
-/* 麦克纳姆轮逆运动学：输入单位为 m/s、m/s、rad/s，输出四轮目标计数。 */
-void Drive_Motor(float vx_mps, float vy_mps, float wz_radps)
+
+static int PI_WheelC(float encoder, float target)
 {
-    float rotation_radius_m;
+    static float pi_pwm, last_bias;
+    return Incremental_PI_WithDeadzone(encoder, target, &pi_pwm, &last_bias);
+}
 
-    float wheel_a_mps;
-    float wheel_b_mps;
-    float wheel_c_mps;
-    float wheel_d_mps;
+static int PI_WheelD(float encoder, float target)
+{
+    static float pi_pwm, last_bias;
+    return Incremental_PI_WithDeadzone(encoder, target, &pi_pwm, &last_bias);
+}
 
-    /*
-     * 实车标定。
-     */
+void Drive_Wheel_Speeds(float v_left_mps, float v_right_mps)
+{
+    MOTOR_A.Target = v_left_mps * MPS_TO_ENCODER_PER_PERIOD;
+    MOTOR_B.Target = v_right_mps * MPS_TO_ENCODER_PER_PERIOD;
+    MOTOR_C.Target = v_left_mps * MPS_TO_ENCODER_PER_PERIOD;
+    MOTOR_D.Target = v_right_mps * MPS_TO_ENCODER_PER_PERIOD;
+
+    MOTOR_A.Motor_Pwm = (float)PI_WheelA((float)MOTOR_A.Encoder, -MOTOR_A.Target);
+    MOTOR_B.Motor_Pwm = (float)PI_WheelB((float)MOTOR_B.Encoder, -MOTOR_B.Target);
+    MOTOR_C.Motor_Pwm = (float)PI_WheelC((float)MOTOR_C.Encoder, MOTOR_C.Target);
+    MOTOR_D.Motor_Pwm = (float)PI_WheelD((float)MOTOR_D.Encoder, MOTOR_D.Target);
+}
+
+void Drive_Twist(float vx_mps, float wz_radps)
+{
+    float v_left_mps;
+    float v_right_mps;
+
     vx_mps *= VX_CALIBRATION;
-    vy_mps *= VY_CALIBRATION;
     wz_radps *= VZ_CALIBRATION;
-    /*
-     * 麦克纳姆轮旋转运动的等效半径。
-     *
-     * MEC_axlespacing：
-     *   底盘中心到前轮轴或后轮轴的距离，单位 m。
-     *
-     * MEC_wheelspacing：
-     *   底盘中心到左轮或右轮的距离，单位 m。
-     */
-    rotation_radius_m = MEC_axlespacing + MEC_wheelspacing;
-    /*
-     * 麦克纳姆轮逆运动学。
-     *
-     * vx、vy 的单位是 m/s。
-     *
-     * wz × radius：
-     * rad/s × m = m/s
-     *
-     * 所以四个结果全部是轮子轮缘线速度 m/s。
-     *
-     * 以下正负号保持原项目不变。
-     */
-    wheel_a_mps = +vx_mps + vy_mps + wz_radps * rotation_radius_m;
-    wheel_b_mps = +vx_mps - vy_mps - wz_radps * rotation_radius_m;
-    wheel_c_mps = +vx_mps - vy_mps + wz_radps * rotation_radius_m;
-    wheel_d_mps = +vx_mps + vy_mps - wz_radps * rotation_radius_m;
-    /*
-     * 将四个轮子的 m/s 统一转换成：
-     *
-     * count / 5 ms
-     *
-     * 这样 Target 与 Read_Encoder() 的返回单位一致。
-     */
-    MOTOR_A.Target = wheel_a_mps * MPS_TO_ENCODER_PER_PERIOD;
-    MOTOR_B.Target = wheel_b_mps * MPS_TO_ENCODER_PER_PERIOD;
-    MOTOR_C.Target = wheel_c_mps * MPS_TO_ENCODER_PER_PERIOD;
-    MOTOR_D.Target = wheel_d_mps * MPS_TO_ENCODER_PER_PERIOD;
-    /*
-     * 速度闭环。
-     *
-     * B、D 的目标取反保留自原项目，
-     * 用于适配当前电机安装方向和编码器方向。
-     */
-    MOTOR_A.Motor_Pwm = Incremental_PI_A(MOTOR_A.Encoder, -MOTOR_A.Target);
-    MOTOR_B.Motor_Pwm = Incremental_PI_B(MOTOR_B.Encoder, -MOTOR_B.Target);
-    MOTOR_C.Motor_Pwm = Incremental_PI_C(MOTOR_C.Encoder, MOTOR_C.Target);
-    MOTOR_D.Motor_Pwm = Incremental_PI_D(MOTOR_D.Encoder, MOTOR_D.Target);
+
+    v_left_mps = vx_mps - wz_radps * SKID_EFF_HALF_TRACK_M;
+    v_right_mps = vx_mps + wz_radps * SKID_EFF_HALF_TRACK_M;
+
+    Drive_Wheel_Speeds(v_left_mps, v_right_mps);
 }

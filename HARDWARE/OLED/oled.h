@@ -16,6 +16,7 @@
 // All rights reserved
 //////////////////////////////////////////////////////////////////////////////////
 extern u8 OLED_GRAM[128][8]; // OLED缓存
+extern volatile u8 oledshow_flage;
 
 #define macOLED_GPIO_PORT GPIOE               /* GPIO端口 */
 #define macOLED_GPIO_CLK RCC_AHB1Periph_GPIOE /* GPIO端口时钟 */

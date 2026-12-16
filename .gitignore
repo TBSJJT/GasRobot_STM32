@@ -54,3 +54,7 @@ __pycache__/
 # ---------- EIDE 模板 ----------
 *.ept
 *.eide-template
+# Local EIDE pack, generated header and Keil log
+/USER/.pack/
+/USER/RTE_Components.h
+/USER/build_log.txt

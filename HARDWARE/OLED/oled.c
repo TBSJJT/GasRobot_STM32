@@ -13,7 +13,7 @@ extern volatile long Encoder_Left_Front, Encoder_Left_Back, Encoder_Right_Front,
 extern u32 calib_sample_count;
 
 /* 1=主界面，0=PI调试界面。主循环每100 ms刷新。 */
-u8 oledshow_flage = 1;
+volatile u8 oledshow_flage = 1;
 
 /*
  * OLED 使用 SSD1306 控制器和四线软件 SPI。
@@ -341,31 +341,37 @@ void oled_show_encoder_acc(void)
     OLED_ShowNum(87, 45, calib_sample_count, 5, 12);
 }
 
+static void oled_show_signed_num(u8 x, u8 y, int32_t value, u8 digits);
+
 static void oled_show_normal(void)
 {
     u16 battery_mv = Battery_GetVoltageMv();
 
     OLED_Clear();
 
-    // 第 1 行：控制模式与电池电压
-    OLED_ShowString(0, 0, "M:", 12);
+    // 第 1 行：控制源（ROSv2 / BT 蓝牙）与电池电压
     if (mode_choose == 1)
-        OLED_ShowString(12, 0, "ROS", 12);
+        OLED_ShowString(0, 0, "M:ROSv2", 12);
     else
-        OLED_ShowString(12, 0, "BT", 12);
+    {
+        OLED_ShowString(0, 0, "M:BT R", 12);
+        OLED_ShowNum(38, 0, Bluetooth_Radius_Mm, 3, 12);
+    }
     OLED_ShowString(87, 0, "B:", 12);
     OLED_ShowNum(99, 0, battery_mv / 1000U, 2, 12);
     OLED_DrawPoint(113, 10, 1);
     OLED_ShowNum(115, 0, (battery_mv % 1000U) / 100U, 1, 12);
     OLED_ShowChar(121, 0, 'V', 12, 1);
 
-    // 第 2 行：底盘结构与蓝牙速度档位对应的线速度
-    OLED_ShowString(0, 10, "Move:", 12);
-    if (Movement_choose == 1)
-        OLED_ShowString(40, 10, "Mec", 12);
+    // 第 2 行：控制帧模式（ROS下 Tws/Whl，蓝牙下显示档位目标 mm/s）与实时线速度 mm/s
+    OLED_ShowString(0, 10, "Skid:", 12);
+    if (mode_choose == 0)
+        OLED_ShowNum(32, 10, 150 + 50 * Bluetooth_Speed_Level, 3, 12);
+    else if (active_cmd_mode == ROS_CMD_MODE_WHEEL)
+        OLED_ShowString(32, 10, "Whl", 12);
     else
-        OLED_ShowString(40, 10, "Akm", 12);
-    OLED_ShowNum(65, 10, 120 + 40 * Bluetooth_Speed_Level, 3, 12);
+        OLED_ShowString(32, 10, "Tws", 12);
+    oled_show_signed_num(64, 10, display_vx_mmps, 4);
 
     // 第 3～5 行：姿态角，单位为度
     OLED_ShowString(0, 20, "Pitch:", 12);
@@ -496,28 +502,4 @@ void oled_show(void)
         oled_show_normal();
     else
         oled_show_pi_tuning();
-}
-
-unsigned char i;          // DataScope 发送循环索引
-unsigned char Send_Count; // 当前 DataScope 帧长度
-
-void DataScope_send(void)
-{
-
-    DataScope_Get_Channel_Data(12, 1);
-    DataScope_Get_Channel_Data(24, 2);
-    DataScope_Get_Channel_Data(0, 3);
-    DataScope_Get_Channel_Data(0, 5);
-    DataScope_Get_Channel_Data(0, 6);
-    DataScope_Get_Channel_Data(0, 7);
-    DataScope_Get_Channel_Data(0, 8);
-    DataScope_Get_Channel_Data(0, 9);
-    DataScope_Get_Channel_Data(0, 10);
-    Send_Count = DataScope_Data_Generate(10);
-    for (i = 0; i < Send_Count; i++)
-    {
-        while ((USART1->SR & 0X40) == 0)
-            ;
-        USART1->DR = DataScope_OutPut_Buffer[i];
-    }
 }

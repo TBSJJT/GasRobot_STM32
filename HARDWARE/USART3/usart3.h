@@ -1,45 +1,56 @@
-/* ROS2 串口协议、命令快照和遥测发送接口。 */
+/* ROS2 串口协议 v2（纯 v2 二进制 CRC16 协议：12B 控制帧 + 100 Hz 54B 遥测帧）。 */
 #ifndef __USART3_H
 #define __USART3_H
 
 #include "sys.h"
 
-#define FRAME_HEADER 0x7B
-#define FRAME_TAIL 0x7D
-#define RECEIVE_DATA_SIZE 9U
-#define SEND_DATA_SIZE 23U
-#define USART3_RX_BUFFER_SIZE 128U
-#define USART3_TX_BUFFER_SIZE 128U
+#define USART3_BAUDRATE 230400U
 
-#define ROS_LINEAR_MAX_MMPS 500
-#define ROS_ANGULAR_MAX_MRADPS 1200
+#define V2_HEAD0 0xAAU
+#define V2_HEAD1 0x55U
+
+#define V2_TYPE_TELEMETRY 0x01U /* STM32 -> ROS2: 100 Hz 54 字节遥测帧 */
+#define V2_TYPE_CMD_TWIST 0x10U /* ROS2 -> STM32: 12 字节 (vx_mmps, wz_mradps) */
+#define V2_TYPE_CMD_WHEEL 0x11U /* ROS2 -> STM32: 12 字节 (v_left_mmps, v_right_mmps) */
+
+#define V2_TELEMETRY_PAYLOAD_LEN 48U
+#define V2_TELEMETRY_FRAME_SIZE 54U
+
+#define V2_CMD_PAYLOAD_LEN 6U
+#define V2_CMD_FRAME_SIZE 12U
+
+/* 环形缓冲区大小（必须为 2 的幂） */
+#define USART3_RX_BUFFER_SIZE 256U
+#define USART3_TX_BUFFER_SIZE 512U
+
+/* 速度安全限幅 */
+#define ROS_LINEAR_MAX_MMPS 1200
+#define ROS_ANGULAR_MAX_MRADPS 4000
 #define ROS_COMMAND_TIMEOUT_MS 300U
 
-/*
- * RX: 7B vx/i16 vy/i16 wz/i16 sum[1..6] 7D，9字节。
- * TX: 7B vx/i16 vy/i16 wz/i16 accXYZ gyroXYZ yaw/i16 sum[1..20] 7D，23字节。
- * 所有i16均为有符号大端；vx/vy为mm/s，wz为mrad/s，IMU为原始计数。
- * yaw 单位为0.01°，范围为-18000～18000，对应-180.00°～180.00°。
- */
-typedef struct
-{
-    u8 buffer[SEND_DATA_SIZE];
-} SEND_DATA;
+#define ROS_CMD_MODE_TWIST 0U
+#define ROS_CMD_MODE_WHEEL 1U
 
 typedef struct
 {
-    u8 buffer[RECEIVE_DATA_SIZE];
-} RECEIVE_DATA;
+    u8 mode;         /* ROS_CMD_MODE_TWIST 或 ROS_CMD_MODE_WHEEL */
+    short vx_mmps;   /* Twist 模式线速度 mm/s（前进为正） */
+    short wz_mradps; /* Twist 模式角速度 mrad/s（左转逆时针为正） */
+    short vl_mmps;   /* Wheel 模式左侧目标线速度 mm/s（前进为正） */
+    short vr_mmps;   /* Wheel 模式右侧目标线速度 mm/s（前进为正） */
+    u32 sequence;    /* 有效帧递增序号 */
+} ROS_CommandSnapshot;
 
-extern RECEIVE_DATA Receive_Data;
-
+u16 CRC16_Modbus(const u8 *data, u16 length);
 void uart3_init(u32 bound);
 void USART3_IRQHandler(void);
 void USART3_ProcessRx(void);
-void ROS_Command_GetSnapshot(short *x_mmps, short *y_mmps, short *z_mradps, u32 *sequence);
-void Data_transition(void);
-u8 USART3_SEND(void);
+void ROS_Command_GetSnapshot(ROS_CommandSnapshot *out);
+void USART3_SetCmdActiveFlag(u8 active);
+void USART3_BuildTelemetryFrame(void);
+u8 USART3_QueueTelemetryFrame(void);
 u32 USART3_GetRxOverflowCount(void);
 u32 USART3_GetTxOverflowCount(void);
+u32 USART3_GetRxCrcErrorCount(void);
 
 #endif

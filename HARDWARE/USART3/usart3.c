@@ -1,23 +1,32 @@
 /*
  * 文件：usart3.c
- * 作用：接收 ROS2 速度命令，并发送轮速、IMU 原始量和姿态航向遥测帧。
+ * 作用：实现 RK3588 <-> STM32F407 纯协议 v2（230400 bps, Little-Endian, CRC-16/MODBUS）收发。
+ *
+ * 1. 下行控制帧（12 字节）：
+ *    - Twist 帧 (0x10): AA 55 10 06 | seq(u16) | vx_mmps(i16) | wz_mradps(i16) | crc16(u16)
+ *    - Wheel 帧 (0x11): AA 55 11 06 | seq(u16) | vl_mmps(i16) | vr_mmps(i16)   | crc16(u16)
+ * 2. 上行 100 Hz 遥测帧（54 字节）：
+ *    Offset 0..3  : AA 55 01 30
+ *    Offset 4..5  : seq (u16)
+ *    Offset 6..9  : t_ms (u32, system_time_ms)
+ *    Offset 10..25: enc_cum[4] (i32 x 4: LF, RF, LB, RB，前进均为正)
+ *    Offset 26..33: target_x100[4] (i16 x 4: 四轮目标 count/5ms × 100，前进为正)
+ *    Offset 34..39: acc_raw[3] (i16 x 3: 底盘系 X前 Y左 Z上，4096 LSB/g)
+ *    Offset 40..45: gyro_raw[3] (i16 x 3: 零偏校正后底盘系 X前 Y左 Z上，131 LSB/dps)
+ *    Offset 46..47: yaw_cdeg (i16: 0.01 deg)
+ *    Offset 48..49: vbat_mv (u16: mV)
+ *    Offset 50..51: status_flags (u16: bit0=imu_calib_ok, bit1=stationary, bit2=cmd_active, bit3=wheel_mode)
+ *    Offset 52..53: crc16 (CRC-16/MODBUS over 0..51)
  */
 
 #include "usart3.h"
 
-SEND_DATA Send_Data;
-RECEIVE_DATA Receive_Data;
+static u8 tx_frame_buf[V2_TELEMETRY_FRAME_SIZE];
+static u8 rx_frame_buf[V2_CMD_FRAME_SIZE];
 
-static volatile short ros_command_x_mmps;
-static volatile short ros_command_y_mmps;
-static volatile short ros_command_z_mradps;
-static volatile u32 ros_command_sequence;
+static volatile ROS_CommandSnapshot ros_cmd_state;
+static volatile u8 ros_cmd_active_flag;
 
-/*
- * USART3收发环形缓冲区。
- * RX：中断写head，主循环读tail。
- * TX：主循环写head，中断读tail。
- */
 typedef struct
 {
     u8 data[USART3_RX_BUFFER_SIZE];
@@ -36,23 +45,65 @@ static USART3_RX_RING usart3_rx_ring;
 static USART3_TX_RING usart3_tx_ring;
 static volatile u32 usart3_rx_overflow_count;
 static volatile u32 usart3_tx_overflow_count;
+static volatile u32 usart3_rx_crc_error_count;
+static u16 telemetry_seq;
 
 #define USART3_RX_NEXT(index) ((u16)(((index) + 1U) & (USART3_RX_BUFFER_SIZE - 1U)))
 #define USART3_TX_NEXT(index) ((u16)(((index) + 1U) & (USART3_TX_BUFFER_SIZE - 1U)))
 
-/* 解析协议中的大端有符号整数，返回 int16。 */
-static short Unpack_I16BE(const u8 *src)
+u16 CRC16_Modbus(const u8 *data, u16 length)
 {
-    /* 协议中的 16 位有符号数均采用高字节在前。 */
-    u16 raw = ((u16)src[0] << 8) | src[1];
+    u16 crc = 0xFFFFU;
+    u16 i;
+    u8 bit;
+
+    for (i = 0U; i < length; i++)
+    {
+        crc ^= (u16)data[i];
+        for (bit = 0U; bit < 8U; bit++)
+        {
+            if (crc & 0x0001U)
+                crc = (u16)((crc >> 1) ^ 0xA001U);
+            else
+                crc = (u16)(crc >> 1);
+        }
+    }
+    return crc;
+}
+
+static short Unpack_I16LE(const u8 *src)
+{
+    u16 raw = (u16)src[0] | ((u16)src[1] << 8);
     return (short)raw;
 }
 
-static void Pack_I16BE(u8 *dst, short value)
+static u16 Unpack_U16LE(const u8 *src)
 {
-    u16 raw = (u16)value;
-    dst[0] = (u8)(raw >> 8);
-    dst[1] = (u8)raw;
+    return (u16)src[0] | ((u16)src[1] << 8);
+}
+
+static void Pack_U16LE(u8 *dst, u16 value)
+{
+    dst[0] = (u8)(value & 0xFFU);
+    dst[1] = (u8)((value >> 8) & 0xFFU);
+}
+
+static void Pack_I16LE(u8 *dst, short value)
+{
+    Pack_U16LE(dst, (u16)value);
+}
+
+static void Pack_U32LE(u8 *dst, u32 value)
+{
+    dst[0] = (u8)(value & 0xFFU);
+    dst[1] = (u8)((value >> 8) & 0xFFU);
+    dst[2] = (u8)((value >> 16) & 0xFFU);
+    dst[3] = (u8)((value >> 24) & 0xFFU);
+}
+
+static void Pack_I32LE(u8 *dst, int32_t value)
+{
+    Pack_U32LE(dst, (u32)value);
 }
 
 static short Clamp_Command(short value, short limit)
@@ -66,6 +117,11 @@ static short Clamp_Command(short value, short limit)
 
 static short Clamp_FloatToI16(float value)
 {
+    if (value >= 0.0f)
+        value += 0.5f;
+    else
+        value -= 0.5f;
+
     if (value > 32767.0f)
         return 32767;
     if (value < -32768.0f)
@@ -75,19 +131,12 @@ static short Clamp_FloatToI16(float value)
 
 static short Yaw_ToCentidegrees(float yaw_deg)
 {
-    /*
-     * Mahony 解算的 Yaw 范围为 [-180°, 180°]。
-     * 这里仍执行归一化，防止后续姿态算法调整后输出超出协议范围。
-     */
     while (yaw_deg > 180.0f)
         yaw_deg -= 360.0f;
     while (yaw_deg < -180.0f)
         yaw_deg += 360.0f;
 
-    /* 使用0.01°整数传输，并对正负数执行对称四舍五入。 */
-    if (yaw_deg >= 0.0f)
-        return Clamp_FloatToI16(yaw_deg * 100.0f + 0.5f);
-    return Clamp_FloatToI16(yaw_deg * 100.0f - 0.5f);
+    return Clamp_FloatToI16(yaw_deg * 100.0f);
 }
 
 void uart3_init(u32 bound)
@@ -113,12 +162,16 @@ void uart3_init(u32 bound)
     usart.USART_BaudRate = bound;
     usart.USART_Mode = USART_Mode_Rx | USART_Mode_Tx;
     USART_Init(USART3, &usart);
+
     usart3_rx_ring.head = 0U;
     usart3_rx_ring.tail = 0U;
     usart3_tx_ring.head = 0U;
     usart3_tx_ring.tail = 0U;
     usart3_rx_overflow_count = 0U;
     usart3_tx_overflow_count = 0U;
+    usart3_rx_crc_error_count = 0U;
+    telemetry_seq = 0U;
+
     USART_ITConfig(USART3, USART_IT_RXNE, ENABLE);
     USART_ITConfig(USART3, USART_IT_TXE, DISABLE);
     USART_Cmd(USART3, ENABLE);
@@ -132,7 +185,6 @@ void uart3_init(u32 bound)
 
 void USART3_IRQHandler(void)
 {
-    /* RXNE中断只搬运一个接收字节，不在中断中解析协议。 */
     if (USART_GetITStatus(USART3, USART_IT_RXNE) != RESET)
     {
         u8 byte = (u8)USART_ReceiveData(USART3);
@@ -145,12 +197,10 @@ void USART3_IRQHandler(void)
         }
         else
         {
-            /* 缓冲区满时保留旧数据并丢弃新字节，便于诊断上层处理不及时。 */
             usart3_rx_overflow_count++;
         }
     }
 
-    /* TXE中断从发送环形缓冲区取一个字节交给USART硬件。 */
     if (USART_GetITStatus(USART3, USART_IT_TXE) != RESET)
     {
         if (usart3_tx_ring.tail != usart3_tx_ring.head)
@@ -160,13 +210,11 @@ void USART3_IRQHandler(void)
         }
         else
         {
-            /* 缓冲区为空后必须关闭TXE中断，避免持续进入空中断。 */
             USART_ITConfig(USART3, USART_IT_TXE, DISABLE);
         }
     }
 }
 
-/* 从接收环形缓冲区读取一个字节；无数据时立即返回。 */
 static u8 USART3_ReadByte(u8 *byte)
 {
     if (usart3_rx_ring.head == usart3_rx_ring.tail)
@@ -177,21 +225,17 @@ static u8 USART3_ReadByte(u8 *byte)
     return 1U;
 }
 
-/*
- * 在无效候选帧中寻找下一个帧头，并保留其后的已接收字节。
- * 这样遇到噪声或丢字节后不必再等待完整的9字节周期才能恢复同步。
- */
-static u8 USART3_ResyncFrame(u8 count)
+static u8 USART3_ResyncV2(u8 count)
 {
     u8 start;
     u8 i;
 
     for (start = 1U; start < count; start++)
     {
-        if (Receive_Data.buffer[start] == FRAME_HEADER)
+        if (rx_frame_buf[start] == V2_HEAD0)
         {
             for (i = start; i < count; i++)
-                Receive_Data.buffer[i - start] = Receive_Data.buffer[i];
+                rx_frame_buf[i - start] = rx_frame_buf[i];
             return (u8)(count - start);
         }
     }
@@ -202,130 +246,193 @@ void USART3_ProcessRx(void)
 {
     static u8 count;
     u8 byte;
-    u8 checksum;
-    u8 i;
-    short x;
-    short y;
-    short z;
-    u32 primask;
 
     while (USART3_ReadByte(&byte))
     {
-        if (count == 0U && byte != FRAME_HEADER)
+        if (count == 0U && byte != V2_HEAD0)
             continue;
 
-        Receive_Data.buffer[count++] = byte;
-        if (count < RECEIVE_DATA_SIZE)
-            continue;
+        rx_frame_buf[count++] = byte;
 
-        checksum = 0U;
-        for (i = 1U; i <= 6U; i++)
-            checksum += Receive_Data.buffer[i];
-
-        if (Receive_Data.buffer[8] != FRAME_TAIL || checksum != Receive_Data.buffer[7])
+        if (count == 2U && rx_frame_buf[1] != V2_HEAD1)
         {
-            count = USART3_ResyncFrame(count);
+            count = USART3_ResyncV2(count);
             continue;
         }
 
-        x = Clamp_Command(Unpack_I16BE(&Receive_Data.buffer[1]), ROS_LINEAR_MAX_MMPS);
-        y = Clamp_Command(Unpack_I16BE(&Receive_Data.buffer[3]), ROS_LINEAR_MAX_MMPS);
-        z = Clamp_Command(Unpack_I16BE(&Receive_Data.buffer[5]), ROS_ANGULAR_MAX_MRADPS);
-        count = 0U;
+        if (count == 4U)
+        {
+            u8 ftype = rx_frame_buf[2];
+            u8 flen = rx_frame_buf[3];
+            if ((ftype != V2_TYPE_CMD_TWIST && ftype != V2_TYPE_CMD_WHEEL) ||
+                flen != V2_CMD_PAYLOAD_LEN)
+            {
+                count = USART3_ResyncV2(count);
+                continue;
+            }
+        }
 
-        /* 一次性提交完整命令快照，避免电机中断读到部分更新的数据。 */
-        primask = __get_PRIMASK();
-        __disable_irq();
-        Move_X = x;
-        Move_Y = y;
-        Move_Z = z;
-        ros_command_x_mmps = x;
-        ros_command_y_mmps = y;
-        ros_command_z_mradps = z;
-        ros_command_sequence++;
-        __set_PRIMASK(primask);
+        if (count < V2_CMD_FRAME_SIZE)
+            continue;
+
+        {
+            u16 expected_crc = CRC16_Modbus(rx_frame_buf, V2_CMD_FRAME_SIZE - 2U);
+            u16 received_crc = Unpack_U16LE(&rx_frame_buf[V2_CMD_FRAME_SIZE - 2U]);
+            if (expected_crc != received_crc)
+            {
+                usart3_rx_crc_error_count++;
+                count = USART3_ResyncV2(count);
+                continue;
+            }
+
+            if (rx_frame_buf[2] == V2_TYPE_CMD_TWIST)
+            {
+                short vx = Clamp_Command(Unpack_I16LE(&rx_frame_buf[6]), ROS_LINEAR_MAX_MMPS);
+                short wz = Clamp_Command(Unpack_I16LE(&rx_frame_buf[8]), ROS_ANGULAR_MAX_MRADPS);
+                u32 primask = __get_PRIMASK();
+                __disable_irq();
+                ros_cmd_state.mode = ROS_CMD_MODE_TWIST;
+                ros_cmd_state.vx_mmps = vx;
+                ros_cmd_state.wz_mradps = wz;
+                ros_cmd_state.sequence++;
+                __set_PRIMASK(primask);
+            }
+            else
+            {
+                short vl = Clamp_Command(Unpack_I16LE(&rx_frame_buf[6]), ROS_LINEAR_MAX_MMPS);
+                short vr = Clamp_Command(Unpack_I16LE(&rx_frame_buf[8]), ROS_LINEAR_MAX_MMPS);
+                u32 primask = __get_PRIMASK();
+                __disable_irq();
+                ros_cmd_state.mode = ROS_CMD_MODE_WHEEL;
+                ros_cmd_state.vl_mmps = vl;
+                ros_cmd_state.vr_mmps = vr;
+                ros_cmd_state.sequence++;
+                __set_PRIMASK(primask);
+            }
+            count = 0U;
+        }
     }
 }
 
-void ROS_Command_GetSnapshot(short *x_mmps, short *y_mmps, short *z_mradps, u32 *sequence)
+void ROS_Command_GetSnapshot(ROS_CommandSnapshot *out)
 {
     u32 primask = __get_PRIMASK();
-
-    /* 临界区保证主循环读到同一条完整命令，而不是中断更新一半的数据。 */
     __disable_irq();
-    *x_mmps = ros_command_x_mmps;
-    *y_mmps = ros_command_y_mmps;
-    *z_mradps = ros_command_z_mradps;
-    *sequence = ros_command_sequence;
+    *out = ros_cmd_state;
     __set_PRIMASK(primask);
 }
 
-void Data_transition(void)
+void USART3_SetCmdActiveFlag(u8 active)
 {
+    ros_cmd_active_flag = active;
+}
+
+void USART3_BuildTelemetryFrame(void)
+{
+    u32 t_ms_snap;
+    int32_t cum_lf, cum_rf, cum_lb, cum_rb;
+    float tgt_a, tgt_b, tgt_c, tgt_d;
     int encoder_a, encoder_b, encoder_c, encoder_d;
-    float ea, eb, ec, ed;
-    float count_to_mps;
-    short vx_mmps, vy_mmps, wz_mradps;
+    short tgt_x100[4];
     short acc_x, acc_y, acc_z;
     short gyro_x, gyro_y, gyro_z;
+    u16 vbat_mv;
+    u16 flags = 0U;
+    u16 crc;
     u32 primask;
-    u8 checksum = 0;
-    u8 i;
+    float count_to_mps;
 
     primask = __get_PRIMASK();
     __disable_irq();
+    t_ms_snap = system_time_ms;
+    cum_lf = -(int32_t)Encoder_Left_Front;
+    cum_rf = -(int32_t)Encoder_Right_Front;
+    cum_lb = (int32_t)Encoder_Left_Back;
+    cum_rb = (int32_t)Encoder_Right_Back;
+
+    tgt_a = MOTOR_A.Target;
+    tgt_b = MOTOR_B.Target;
+    tgt_c = MOTOR_C.Target;
+    tgt_d = MOTOR_D.Target;
+
     encoder_a = MOTOR_A.Encoder;
     encoder_b = MOTOR_B.Encoder;
     encoder_c = MOTOR_C.Encoder;
     encoder_d = MOTOR_D.Encoder;
     __set_PRIMASK(primask);
 
-    ea = -(float)encoder_a;
-    eb = -(float)encoder_b;
-    ec = (float)encoder_c;
-    ed = (float)encoder_d;
-    count_to_mps = 1.0f / (ENCODER_COUNTS_PER_METER * MOTOR_CONTROL_PERIOD_S);
+    tgt_x100[0] = Clamp_FloatToI16(tgt_a * 100.0f);
+    tgt_x100[1] = Clamp_FloatToI16(tgt_b * 100.0f);
+    tgt_x100[2] = Clamp_FloatToI16(tgt_c * 100.0f);
+    tgt_x100[3] = Clamp_FloatToI16(tgt_d * 100.0f);
 
-    vx_mmps = Clamp_FloatToI16((ea + eb + ec + ed) * 250.0f * count_to_mps);
-    vy_mmps = Clamp_FloatToI16(-(ea - eb - ec + ed) * 250.0f * count_to_mps);
-    wz_mradps = Clamp_FloatToI16((ea - eb + ec - ed) * 250.0f * count_to_mps /
-                                 (MEC_axlespacing + MEC_wheelspacing));
-
-    /* 映射到底盘坐标：X/Y反向，Z保持；陀螺仪先扣除零偏。 */
-    acc_x = (short)-icm_acc_x;
-    acc_y = (short)-icm_acc_y;
+    acc_x = (short)(-icm_acc_x);
+    acc_y = (short)(-icm_acc_y);
     acc_z = icm_acc_z;
-    /* 发送在线校正角速度；ZARU 生效时三轴严格输出零。 */
+
     gyro_x = Clamp_FloatToI16(-Gyro_x * 131.0f);
     gyro_y = Clamp_FloatToI16(-Gyro_y * 131.0f);
     gyro_z = Clamp_FloatToI16(Gyro_z * 131.0f);
 
-    /*
-     * 遥测帧：帧头 + 轮速/加速度/角速度各三轴 + 绝对 Yaw + 校验和 + 帧尾，
-     * 共 23 字节。Yaw 直接取下位机已积分的姿态角，ROS 端不再重复积分。
-     */
-    Send_Data.buffer[0] = FRAME_HEADER;
-    Pack_I16BE(&Send_Data.buffer[1], vx_mmps);
-    Pack_I16BE(&Send_Data.buffer[3], vy_mmps);
-    Pack_I16BE(&Send_Data.buffer[5], wz_mradps);
-    Pack_I16BE(&Send_Data.buffer[7], acc_x);
-    Pack_I16BE(&Send_Data.buffer[9], acc_y);
-    Pack_I16BE(&Send_Data.buffer[11], acc_z);
-    Pack_I16BE(&Send_Data.buffer[13], gyro_x);
-    Pack_I16BE(&Send_Data.buffer[15], gyro_y);
-    Pack_I16BE(&Send_Data.buffer[17], gyro_z);
-    Pack_I16BE(&Send_Data.buffer[19], Yaw_ToCentidegrees(Yaw));
-    for (i = 1; i <= 20; i++)
-        checksum += Send_Data.buffer[i];
-    Send_Data.buffer[21] = checksum;
-    Send_Data.buffer[22] = FRAME_TAIL;
+    vbat_mv = Battery_GetVoltageMv();
 
-    Move_X_Show = vx_mmps;
-    Move_Y_Show = vy_mmps;
-    Move_Z_Show = wz_mradps;
+    if (icm_gyro_calibration_ok)
+        flags |= (1U << 0);
+    if (IMU_BiasKalman_IsStationary())
+        flags |= (1U << 1);
+    if (ros_cmd_active_flag)
+        flags |= (1U << 2);
+    if (ros_cmd_state.mode == ROS_CMD_MODE_WHEEL)
+        flags |= (1U << 3);
+
+    tx_frame_buf[0] = V2_HEAD0;
+    tx_frame_buf[1] = V2_HEAD1;
+    tx_frame_buf[2] = V2_TYPE_TELEMETRY;
+    tx_frame_buf[3] = V2_TELEMETRY_PAYLOAD_LEN;
+
+    Pack_U16LE(&tx_frame_buf[4], telemetry_seq++);
+    Pack_U32LE(&tx_frame_buf[6], t_ms_snap);
+
+    Pack_I32LE(&tx_frame_buf[10], cum_lf);
+    Pack_I32LE(&tx_frame_buf[14], cum_rf);
+    Pack_I32LE(&tx_frame_buf[18], cum_lb);
+    Pack_I32LE(&tx_frame_buf[22], cum_rb);
+
+    Pack_I16LE(&tx_frame_buf[26], tgt_x100[0]);
+    Pack_I16LE(&tx_frame_buf[28], tgt_x100[1]);
+    Pack_I16LE(&tx_frame_buf[30], tgt_x100[2]);
+    Pack_I16LE(&tx_frame_buf[32], tgt_x100[3]);
+
+    Pack_I16LE(&tx_frame_buf[34], acc_x);
+    Pack_I16LE(&tx_frame_buf[36], acc_y);
+    Pack_I16LE(&tx_frame_buf[38], acc_z);
+
+    Pack_I16LE(&tx_frame_buf[40], gyro_x);
+    Pack_I16LE(&tx_frame_buf[42], gyro_y);
+    Pack_I16LE(&tx_frame_buf[44], gyro_z);
+
+    Pack_I16LE(&tx_frame_buf[46], Yaw_ToCentidegrees(Yaw));
+    Pack_U16LE(&tx_frame_buf[48], vbat_mv);
+    Pack_U16LE(&tx_frame_buf[50], flags);
+
+    crc = CRC16_Modbus(tx_frame_buf, 52U);
+    Pack_U16LE(&tx_frame_buf[52], crc);
+
+    count_to_mps = 1.0f / (ENCODER_COUNTS_PER_METER * MOTOR_CONTROL_PERIOD_S);
+    {
+        float v_lf = -(float)encoder_a * count_to_mps;
+        float v_rf = -(float)encoder_b * count_to_mps;
+        float v_lb = (float)encoder_c * count_to_mps;
+        float v_rb = (float)encoder_d * count_to_mps;
+        float v_left = 0.5f * (v_lf + v_lb);
+        float v_right = 0.5f * (v_rf + v_rb);
+        display_vx_mmps = Clamp_FloatToI16(0.5f * (v_left + v_right) * 1000.0f);
+        display_wz_mradps =
+            Clamp_FloatToI16(((v_right - v_left) / (2.0f * SKID_EFF_HALF_TRACK_M)) * 1000.0f);
+    }
 }
 
-u8 USART3_SEND(void)
+u8 USART3_QueueTelemetryFrame(void)
 {
     u16 used;
     u16 free_length;
@@ -333,22 +440,21 @@ u8 USART3_SEND(void)
     u8 i;
     u32 primask = __get_PRIMASK();
 
-    /* 整帧入队：空间不足时不写入任何字节，避免产生残缺反馈帧。 */
     __disable_irq();
     head = usart3_tx_ring.head;
     used = (u16)((head - usart3_tx_ring.tail) & (USART3_TX_BUFFER_SIZE - 1U));
     free_length = (u16)(USART3_TX_BUFFER_SIZE - 1U - used);
 
-    if (free_length < SEND_DATA_SIZE)
+    if (free_length < V2_TELEMETRY_FRAME_SIZE)
     {
         usart3_tx_overflow_count++;
         __set_PRIMASK(primask);
         return 0U;
     }
 
-    for (i = 0U; i < SEND_DATA_SIZE; i++)
+    for (i = 0U; i < V2_TELEMETRY_FRAME_SIZE; i++)
     {
-        usart3_tx_ring.data[head] = Send_Data.buffer[i];
+        usart3_tx_ring.data[head] = tx_frame_buf[i];
         head = USART3_TX_NEXT(head);
     }
 
@@ -366,4 +472,9 @@ u32 USART3_GetRxOverflowCount(void)
 u32 USART3_GetTxOverflowCount(void)
 {
     return usart3_tx_overflow_count;
+}
+
+u32 USART3_GetRxCrcErrorCount(void)
+{
+    return usart3_rx_crc_error_count;
 }

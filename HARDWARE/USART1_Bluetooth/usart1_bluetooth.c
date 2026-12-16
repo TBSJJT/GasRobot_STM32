@@ -3,6 +3,7 @@
 #include "usart1_bluetooth.h"
 u8 Usart1_Receive;
 volatile u8 Usart1_control_flag = 0;
+volatile u16 Bluetooth_Radius_Mm = BT_RADIUS_DEFAULT_MM;
 //////////////////////////////////////////////////////////////////////////////////
 // 如果使用ucos,则包括下面的头文件即可.
 #if SYSTEM_SUPPORT_OS
@@ -81,10 +82,10 @@ void uart1_init(u32 bound)
 #if EN_USART1_RX
     USART_ITConfig(USART1, USART_IT_RXNE, ENABLE); // 开启相关中断
 
-    // Usart1 NVIC 配置
+    // Usart1 NVIC 配置（低于 TIM7 电机硬实时中断，与 USART3 同级）
     NVIC_InitStructure.NVIC_IRQChannel = USART1_IRQn;         // 串口1中断通道
-    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 0; // 抢占优先级1
-    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 1;        // 子优先级1
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 1; // 抢占优先级1
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 2;        // 子优先级2
     NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;           // IRQ通道使能
     NVIC_Init(&NVIC_InitStructure); // 根据指定的参数初始化VIC寄存器、
 
@@ -177,6 +178,50 @@ void USART1_IRQHandler(void)
             Usart1_control_flag = 9; // I = 左转
         else if (Usart1_Receive == 74)
             Usart1_control_flag = 10; // J = 右转
+        else if (Usart1_Receive == 'K' || Usart1_Receive == 'L' || Usart1_Receive == 'M')
+        {
+            /* Radius selection never starts or resumes motion. */
+            Usart1_control_flag = 0U;
+            if (Usart1_Receive == 'K' && Bluetooth_Radius_Mm > BT_RADIUS_MIN_MM)
+                Bluetooth_Radius_Mm -= BT_RADIUS_STEP_MM;
+            else if (Usart1_Receive == 'L' && Bluetooth_Radius_Mm < BT_RADIUS_MAX_MM)
+                Bluetooth_Radius_Mm += BT_RADIUS_STEP_MM;
+            else if (Usart1_Receive == 'M')
+                Bluetooth_Radius_Mm = BT_RADIUS_DEFAULT_MM;
+        }
+        else if (Usart1_Receive == 'R')
+        {
+            /* 强制切到 ROS2 控制模式（不触发运动） */
+            Usart1_control_flag = 0U;
+            if (mode_choose == 0U)
+            {
+                mode_choose = 1U;
+                LED0 = !LED0;
+            }
+        }
+        else if (Usart1_Receive == 'T')
+        {
+            /* 强制切到蓝牙遥控模式并停车（可作无线接管/急停） */
+            Usart1_control_flag = 0U;
+            if (mode_choose != 0U)
+            {
+                mode_choose = 0U;
+                LED0 = !LED0;
+            }
+        }
+        else if (Usart1_Receive == 'Q')
+        {
+            /* 一键切换控制模式：ROS2 <-> 蓝牙 BT（切换时清零运动指令） */
+            Usart1_control_flag = 0U;
+            mode_choose = (mode_choose == 0U) ? 1U : 0U;
+            LED0 = !LED0;
+        }
+        else if (Usart1_Receive == 'O')
+        {
+            /* 切换 OLED 显示页：主状态页 <-> PI 调试页（不改变控制模式） */
+            Usart1_control_flag = 0U;
+            oledshow_flage = (oledshow_flage == 0U) ? 1U : 0U;
+        }
         else if (Usart1_Receive == 88)
         {
             if (Bluetooth_Speed_Level < 4)

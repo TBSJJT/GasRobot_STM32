@@ -2,7 +2,7 @@ version: "4.1"
 name: LED
 type: ARM
 deviceName: null
-packDir: null
+packDir: .pack/Keil/STM32F4xx_DFP.3.1.1
 srcDirs: []
 virtualFolder:
   name: <virtual_root>
@@ -21,18 +21,15 @@ virtualFolder:
         - path: ../HARDWARE/BEEP/beep.c
         - path: ../HARDWARE/OLED/oled.c
         - path: ../HARDWARE/SPI/spi.c
-        - path: ../HARDWARE/USART_HMI/USART_HMI.c
         - path: ../HARDWARE/USART1_Bluetooth/usart1_bluetooth.c
         - path: ../HARDWARE/TIMER7/timer7.c
         - path: ../HARDWARE/CONTROL/control.c
         - path: ../HARDWARE/ADC/adc.c
         - path: ../HARDWARE/WATCHDOG/watchdog.c
-        - path: ../HARDWARE/DataScope_DP/DataScope_DP.c
         - path: ../HARDWARE/ENC/enc.c
         - path: ../HARDWARE/MOTOR/motor.c
         - path: ../HARDWARE/IIC/IOI2C.c
         - path: ../HARDWARE/USART3/usart3.c
-        - path: ../HARDWARE/UART4-NRF/uart4_NRF.c
         - path: ../HARDWARE/ICM20602/icm20602.c
         - path: ../HARDWARE/ws2812/ws2812.c
       folders: []

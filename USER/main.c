@@ -1,53 +1,47 @@
 /*
  * 文件：main.c
- * 作用：完成硬件初始化，并在前台循环中调度 IMU、通信和显示任务。
- * 调度：TIM7 每 1 ms 产生节拍；电机闭环在中断中运行，其余任务在主循环运行。
+ * 作用：四驱橡胶轮底盘硬实时主控固件（STM32F407）。
+ * 调度：
+ *   - TIM7 1 kHz 中断内每 5 ms (200 Hz) 执行四轮编码器采样与带死区补偿的增量式 PI 速度闭环（支持 ROS2 协议 v2 与蓝牙遥控双模式）；
+ *   - 主循环每 10 ms (100 Hz) 同拍执行 ICM20602 读取、零偏卡尔曼 + Mahony 姿态解算与协议 v2 54B 遥测帧入队；
+ *   - 主循环每 100 ms (10 Hz) 更新电池 ADC 与 OLED 状态页；
+ *   - WS2812 驱动保留在工程中，默认不初始化（ws2812_enabled = 0），需要灯光时置 1 并开启 WS2812b_Configuration() 即可。
  */
 
 #include "sys.h"
 
-/* 人机界面及通信状态。 */
-u8 HMI_DATA_flag, Pass_flag, Res_Flag;
-u8 HMI_Res, key, rand_num, Usart_Receive_Show;
-u32 MCU_Res;
-
-/* 四轮累计编码器计数，用于里程统计和 ROS2 反馈。 */
+/* 四轮累计编码器计数 */
 volatile long int Encoder_Left_Front;
 volatile long int Encoder_Left_Back;
 volatile long int Encoder_Right_Front;
 volatile long int Encoder_Right_Back;
 u32 calib_sample_count;
 
-/* 电机、控制器和遥控相关的全局参数。 */
-int Motor_Left_Front, Motor_Right_Front, Motor_Left_Back, Motor_Right_Back;
-int Left_Front_Dis, Left_Back_Dis, Right_Front_Dis, Right_Back_Dis;
-float Velocity_KP = 90.0f;
-float Velocity_KI = 40.0f;
-volatile u8 Bluetooth_Speed_Level;
-volatile u8 mode_choose = 1;
-volatile u8 Movement_choose = 1;
-float Vx, Vy, Vz;
-float Angle_Balance_X, Gyro_Balance, Gyro_Turn, Acceleration_Z;
-short Move_X, Move_Y, Move_Z, Move_X_Show, Move_Y_Show, Move_Z_Show;
-float DataBuf_float[2];
-short DataBuf_short[1];
+/* 四轮速度环 PI 增益（2026-12-16 按 fwd02 辨识电机模型 tau=175ms 整定，将起步超调从 ~40% 压至 <4%） */
+float Velocity_KP = 200.0f;
+float Velocity_KI = 12.0f;
+
+/* 控制模式（默认 1 = ROS2 控制；按板载按键或蓝牙可切换 0 = 蓝牙差速遥控） */
+volatile u8 mode_choose = 1U;
+volatile u8 Bluetooth_Speed_Level = 1U;
 float Yaw_Kp = 1.2f;
 float Yaw_Kd = 0.08f;
-float Yaw_set;
-int time_show_control, time_show_main;
+float Yaw_set = 0.0f;
 
-/* 前台任务标志和 1 ms 系统时间。 */
-volatile u8 task_flag_10ms, task_flag_20ms, task_flag_100ms;
+/* OLED 显示与 WS2812 状态量 */
+volatile u8 active_cmd_mode = ROS_CMD_MODE_TWIST;
+short display_vx_mmps;
+short display_wz_mradps;
+int time_show_main;
+u8 ws2812_enabled = 0U; /* 默认不初始化 WS2812，保留代码随时可启用 */
+u8 ws2812_color = 0U;
+u8 ws2812_mode = 0U;
+
+/* 前台任务节拍标志与 1 ms 硬件系统时钟 */
+volatile u8 task_flag_10ms, task_flag_100ms;
 volatile u32 system_time_ms;
 volatile u32 imu_timing_fault_count;
-u8 ws2812_color, ws2812_mode;
 
-extern u8 oledshow_flage;
-
-/*
- * 原子地读取并清除任务标志。
- * 临界区很短，只用于避免主循环与 TIM7 中断同时修改同一标志。
- */
 static u8 Task_Take(volatile u8 *flag)
 {
     u32 primask = __get_PRIMASK();
@@ -63,11 +57,10 @@ static u8 Task_Take(volatile u8 *flag)
 
 int main(void)
 {
-    u32 last_imu_time_ms = 0U;// 上次 IMU 任务的系统时间，单位 ms
-    u32 current_imu_time_ms;// 本次 IMU 任务的系统时间，单位 ms
-    u32 elapsed_imu_time_ms;// 本次 IMU 任务与上次的时间差，单位 ms
+    u32 last_imu_time_ms = 0U;
+    u32 current_imu_time_ms;
+    u32 elapsed_imu_time_ms;
 
-    /* 基础外设和底盘驱动初始化。 */
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
     delay_init(168);
     LED_Init();
@@ -81,48 +74,55 @@ int main(void)
     Encoder_Init_TIM3();
     Encoder_Init_TIM2();
 
-    /* IMU 校准期间必须保持机器人完全静止。 */
+    /* 上电静止校准 ICM20602 陀螺仪零偏 */
     icm20602_init_simspi();
     icm20602_gyro_calibrate();
     IMU_BiasKalman_Init(icm_gyro_bias_x, icm_gyro_bias_y, icm_gyro_bias_z, icm_temperature_c);
 
-    /* 通信、显示和系统保护最后启动。 */
+    /* USART1: 蓝牙遥控 (9600)；USART3: RK3588 ROS2 协议 v2 (230400) */
     uart1_init(9600);
-    uart3_init(115200);
+    uart3_init(USART3_BAUDRATE);
+
+    /* WS2812 保留但不默认初始化；如需启用将 ws2812_enabled 设为 1U */
+    if (ws2812_enabled)
+    {
+        WS2812b_Configuration();
+    }
+
     Battery_ADC_Update();
     oled_show();
     Watchdog_Init();
-    TIM7_Int_Init(10 - 1, 8400 - 1); /* 84 MHz / 8400 / 10 = 1 kHz。 */
-    //WS2812b_Configuration();// RGB灯初始化
+    TIM7_Int_Init(10 - 1, 8400 - 1); /* 84 MHz / 8400 / 10 = 1 kHz */
+
     while (1)
     {
         Watchdog_Feed();
 
-        /*
-         * 在中断外解析USART3接收字节。
-         * RXNE中断只负责将字节写入环形缓冲区，避免在中断中组帧和校验。
-         */
+        /* 非阻塞解析 USART3 协议 v2 控制帧 */
         USART3_ProcessRx();
 
-        /* 按键切换显示页和控制模式。 */
+        /* 按键切换控制源（ROS2 <-> 蓝牙 BT）及 OLED 页面 */
         if (KEY_Scan(0))
         {
             LED0 = !LED0;
             LED1 = !LED1;
             oledshow_flage = !oledshow_flage;
             mode_choose = !mode_choose;
-        		ws2812_color+=1;
-            if(ws2812_color==8)ws2812_color=0;
+            ws2812_color++;
+            if (ws2812_color >= 8U)
+                ws2812_color = 0U;
         }
 
-        /*
-         * 10 ms：读取 IMU 并更新姿态。
-         * 使用实际时间差，避免主循环偶发延迟造成固定 dt 积分误差。
-         */
+        /* 10 ms (100 Hz)：IMU 姿态更新 + 54 字节协议 v2 遥测帧同拍发送（蓝牙手驾模式下同样上传，便于手驾采集滑移真值！） */
         if (Task_Take(&task_flag_10ms))
         {
-        	if(ws2812_mode==0)RGB_Breathing(Pixel_S1_NUM,ws2812_color);   //RGB_Breathing SET
-			else RGB_Marquee(Pixel_S1_NUM,5,ws2812_color);                //RGB_Marquee SET(1-100Hz)
+            if (ws2812_enabled)
+            {
+                if (ws2812_mode == 0U)
+                    RGB_Breathing(Pixel_S1_NUM, ws2812_color);
+                else
+                    RGB_Marquee(Pixel_S1_NUM, 5, ws2812_color);
+            }
 
             current_imu_time_ms = system_time_ms;
             if (last_imu_time_ms == 0U)
@@ -134,23 +134,15 @@ int main(void)
 
             if (elapsed_imu_time_ms > 15U)
                 imu_timing_fault_count++;
-
-            /* 防止串口断流等异常造成一次过大的四元数积分。 */
             if (elapsed_imu_time_ms > 50U)
                 elapsed_imu_time_ms = 50U;
 
             IMU_Task_10ms((float)elapsed_imu_time_ms * 0.001f);
+            USART3_BuildTelemetryFrame();
+            (void)USART3_QueueTelemetryFrame();
         }
 
-        /* 20 ms：生成并发送底盘与 IMU 遥测帧。 */
-        if (Task_Take(&task_flag_20ms))
-        {
-            Data_transition();
-            /* 非阻塞入队，实际字节由USART3 TXE中断发送。 */
-            (void)USART3_SEND();
-        }
-
-        /* 100 ms：更新电池电压和 OLED，避免显示操作阻塞实时控制。 */
+        /* 100 ms (10 Hz)：电池电压采样与 OLED 刷新 */
         if (Task_Take(&task_flag_100ms))
         {
             Battery_ADC_Update();
